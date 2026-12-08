@@ -743,7 +743,7 @@
     }
 
     function processCodeBlocks(clone, format, replacements) {
-        const blocks = topLevelElements(queryAll(clone, 'pre, code-block, [data-testid*="code-block"], [data-test-id*="code-block"]'));
+        const blocks = topLevelElements(queryAll(clone, 'pre, code-block, [data-testid*="code-block"], [data-test-id*="code-block"], .chatgpt-code-scrollport'));
 
         blocks.forEach(block => {
             const replacement = formatCodeBlock(block, format, replacements);
@@ -1725,6 +1725,9 @@
 
         if (Array.isArray(references)) {
             references.forEach(reference => {
+                // Client-defined widgets can match entire fenced code blocks.
+                // They are content, not unresolved citations (issue #57).
+                if (reference?.type === 'client_defined_widget') return;
                 const marker = reference?.matched_text;
                 // content_references is not limited to web citations. Current
                 // ChatGPT payloads can include bookkeeping entries whose
