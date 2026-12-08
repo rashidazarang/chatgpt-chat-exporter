@@ -30,9 +30,9 @@
   },
   "homepage": "https://github.com/rashidazarang/chatgpt-chat-exporter#readme",
   "devDependencies": {
-    "@playwright/test": "1.65.1",
+    "@playwright/test": "1.65.2",
     "jsdom": "31.0.1",
-    "terser": "5.51.3"
+    "terser": "5.51.4"
   },
   "engines": {
     "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
