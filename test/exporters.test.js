@@ -1814,7 +1814,8 @@ for (const [id, expected] of Object.entries(renderedWidgetCases)) {
         const markdown = conversation.messages[1].content;
         assert.equal(conversation.source, 'payload');
         assert.equal(conversation.messages.length, 2);
-        assert.doesNotMatch(markdown, /Stored widget fallback|Share image|Add to Favorites|(?:Previous|Next) carousel items|data-d-component/);
+        assert.ok(markdown.includes('\n\n**Stored reply (may include initial widget values)**\n\nStored widget fallback'));
+        assert.doesNotMatch(markdown, /Share image|Add to Favorites|(?:Previous|Next) carousel items|data-d-component/);
 
         if (['listening-figures', 'recording-milestones', 'setlist-ratings', 'recording-scorecard'].includes(id)) {
             const rows = [...markdown.matchAll(/^\| (.+?) \| (.+?) \|$/gm)];
@@ -1944,8 +1945,55 @@ test('a live widget retains DOM and stored references and leaves the attachment 
         document, scroll: false, awaitStreaming: false, maxTotalEmbeddedImageBytes: 4
     });
     assert.match(messages[0].content, /!\[sleeve\.png\]\(data:image\/png;base64,iVBORw==\)/);
-    assert.equal(messages[1].content, 'Bob Marley sleeve notes\n\n**References:**\n\n' +
+    assert.equal(messages[1].content, 'Bob Marley sleeve notes\n\n**Stored reply (may include initial widget values)**\n\nStored sleeve notes\n\n**References:**\n\n' +
         '1. [The sleeve notes](https://example.com/sleeve)\n2. [Recording](https://example.com/recording)\n3. [Archive](https://example.com/archive)');
+});
+
+test('a mounted widget keeps its live input and the complete stored reply', async t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const turn = document.querySelector('[data-message-author-role="assistant"]');
+    turn.dataset.messageId = 'd2';
+    turn.innerHTML = `<p>Listen to Bob Marley at the archive.</p><p>Adjustment: +5.</p>
+        <div data-d-component="card"><h2>Marley listening room</h2>
+        <label data-d-component="label">Annual visitors</label><input data-d-component="input" type="number" value="200"></div>`;
+    turn.querySelector('input').value = '240';
+    const fallbackMarkdown = [
+        'Listen to Bob Marley at the archive.',
+        '**Marley listening room**',
+        'Annual visitors: 200',
+        '**Recording credits**',
+        'Aston Barrett',
+        '[Concert archive](https://example.com/marley-archive)',
+        'Adjustment: -5.',
+        '~~~text\nSide A\n\nSide B\n~~~',
+        'Read the original sleeve notes for more details.'
+    ].join('\n\n');
+    const payload = dilPayload('Opaque widget data', { model_dil_v2: { fallbackMarkdown } });
+    dom.window.fetch = chatGptBackendStub({ payload }).fetch;
+
+    const { messages } = await engine.extractConversationFull({ document, scroll: false, awaitStreaming: false });
+    const text = messages[1].content;
+    const [live, stored] = text.split('\n\n**Stored reply (may include initial widget values)**\n\n');
+    assertTextInOrder(live, ['Listen to Bob Marley', 'Marley listening room', 'Annual visitors', '240'], 'Markdown');
+    assert.equal(stored, fallbackMarkdown);
+});
+
+test('a reply skips the stored section when it exactly matches the live snapshot', async t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const turn = document.querySelector('[data-message-author-role="assistant"]');
+    turn.dataset.messageId = 'd2';
+    turn.innerHTML = '<div data-d-component="card"><h2>Marley listening room</h2><p>Live archive notes</p></div>';
+    const payload = dilPayload('Opaque widget data', {
+        model_dil_v2: { fallbackMarkdown: '## Marley listening room\n\nLive archive notes' }
+    });
+    dom.window.fetch = chatGptBackendStub({ payload }).fetch;
+
+    const { messages } = await engine.extractConversationFull({ document, scroll: false, awaitStreaming: false });
+    assert.equal(messages[1].content, '## Marley listening room\n\nLive archive notes');
 });
 
 test('a rendered widget exports visible control state and escapes literal input as Markdown', t => {
@@ -3341,7 +3389,7 @@ test('a virtualized widget joins the stored branch only when its matching turn i
     assert.equal(swept.source, 'payload');
     assert.equal(swept.messages.length, ids.length);
     assert.deepEqual(swept.messages.slice(0, -1), stored.messages.slice(0, -1));
-    assert.equal(swept.messages.at(-1).content, 'Listening-room visitors\n\n120');
+    assert.equal(swept.messages.at(-1).content, 'Listening-room visitors\n\n120\n\n**Stored reply (may include initial widget values)**\n\nStored Marley archive');
     assert.equal(scroller.scrollTop, 0);
 });
 

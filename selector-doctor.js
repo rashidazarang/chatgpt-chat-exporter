@@ -1810,7 +1810,7 @@
             if (messageId) message.providerMessageId = messageId;
             if (details) {
                 const [id] = providerIds(messageId);
-                state.renderedInterfaces.set(id, { message, citations: details.citations });
+                state.renderedInterfaces.set(id, { message, ...details });
             }
             if (timestamp) Object.assign(message, timestamp);
             state.messages.push(message);
@@ -2491,6 +2491,17 @@
             if (dilFallbackMarkdown(message)) return true;
             const source = payloadContentText(message.content);
             return mayHoldDilSource(source) && parseDil(source).evidence;
+        }
+
+        function mergeRenderedInterface(storedContent, snapshot) {
+            const references = renderReferences(snapshot.citations, 'markdown');
+            const live = references && snapshot.message.content.endsWith(references)
+                ? snapshot.message.content.slice(0, -references.length) : snapshot.message.content;
+            const stored = storedContent.trim();
+            // The rendered DOM does not establish which parts of the stored reply
+            // it covers. Keep the stored text as a whole when it adds content.
+            if (!stored || live.trim() === stored) return live;
+            return `${closeOpenFence(live)}\n\n**Stored reply (may include initial widget values)**\n\n${stored}`;
         }
 
         // The entry point: a payload part in, readable Markdown out. A part with no
@@ -3767,9 +3778,7 @@
             for (const { entry, message, descriptors } of rendered) {
                 const snapshot = options.renderedInterfaces?.get(String(entry.message.id || entry.nodeId));
                 if (snapshot) {
-                    const references = renderReferences(snapshot.citations, format);
-                    message.content = references && snapshot.message.content.endsWith(references)
-                        ? snapshot.message.content.slice(0, -references.length) : snapshot.message.content;
+                    message.content = mergeRenderedInterface(message.content, snapshot);
                 }
                 for (const descriptor of descriptors) {
                     const name = descriptor.name || (descriptor.kind === 'image' ? 'Image attachment' : 'File attachment');
