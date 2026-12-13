@@ -1817,10 +1817,11 @@ for (const [id, expected] of Object.entries(renderedWidgetCases)) {
         assert.ok(markdown.includes('\n\n**Stored reply (may include initial widget values)**\n\nStored widget fallback'));
         assert.doesNotMatch(markdown, /Share image|Add to Favorites|(?:Previous|Next) carousel items|data-d-component/);
 
-        if (['listening-figures', 'recording-milestones', 'setlist-ratings', 'recording-scorecard'].includes(id)) {
+        const chartRows = ['listening-figures', 'recording-milestones', 'setlist-ratings', 'recording-scorecard'].includes(id)
+            ? expected.filter(part => / — [\d~]/.test(part)) : [];
+        if (chartRows.length) {
             const rows = [...markdown.matchAll(/^\| (.+?) \| (.+?) \|$/gm)];
-            assert.deepEqual(rows.slice(2).map(([, label, value]) => `${label} — ${value}`),
-                expected.filter(part => / — [\d~]/.test(part)));
+            assert.deepEqual(rows.slice(2).map(([, label, value]) => `${label} — ${value}`), chartRows);
         }
         const markdownText = markdown.replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
             .replace(/^\| (.*?) \| (.*?) \|$/gm, '$1 — $2')
@@ -1837,6 +1838,14 @@ for (const [id, expected] of Object.entries(renderedWidgetCases)) {
             remoteImages.map(img => [img.src, img.alt]));
         assert.deepEqual(Array.from(markdown.matchAll(/!\[[^\]]*\]\((https:[^)]*)\)/g), match => match[1]),
             remoteImages.map(img => img.src));
+        const htmlChartRows = Array.from(html.content.querySelectorAll('.widget-chart tbody tr'));
+        assert.deepEqual(htmlChartRows.map(row => Array.from(row.cells, cell => cell.textContent).join(' — ')), chartRows);
+        for (const row of htmlChartRows) {
+            const bars = row.querySelector('.widget-chart-bars');
+            assert.equal(bars.getAttribute('aria-hidden'), 'true');
+            assert.equal(bars.childElementCount, id === 'recording-scorecard' ? 10 : 1);
+            row.cells[0].append(' — ');
+        }
         html.content.querySelectorAll('p, div, h1, h2, h3, hr').forEach(element => element.after(' '));
         assertTextInOrder(html.content.textContent.replace(/\s+/g, ' ').trim(), expected, 'HTML');
 
@@ -1873,9 +1882,25 @@ test('a chart-like wrapper keeps the notes between its label and graphic', t => 
     turn.replaceChildren(document.importNode(widgetFixtures.getElementById('listening-figures').content, true));
     const rows = turn.querySelectorAll('[data-d-component="row"]');
     rows[1].after('These listening figures come from the Marley archive.');
-    const { content } = engine.extractConversation({ document }).messages[1];
-    assertTextInOrder(content, ['Three Little Birds', 'Could You Be Loved', 'These listening figures come from the Marley archive.',
+    const { content: markdown } = engine.extractConversation({ document }).messages[1];
+    assertTextInOrder(markdown, ['Three Little Birds', 'Could You Be Loved', 'These listening figures come from the Marley archive.',
         'Waiting in Vain'], 'Markdown');
+    const { content: html } = engine.extractConversation({ document, format: 'html' }).messages[1];
+    assertTextInOrder(html, ['Three Little Birds', 'Could You Be Loved', 'These listening figures come from the Marley archive.',
+        'Waiting in Vain', 'width:48%'], 'HTML');
+});
+
+test('widget rows with layout spacers keep their inline formatting', t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    document.querySelector('[data-message-author-role="assistant"]').innerHTML = `<div data-d-component="card">
+        <div data-d-component="row"><p><em>Exodus</em></p><div data-d-component="box" style="width:24px"></div><p>1977</p></div>
+        <div data-d-component="row"><p><em>Survival</em></p><div data-d-component="box" style="width:24px"></div><p>1979</p></div>
+    </div>`;
+    const { content } = engine.extractConversation({ document, format: 'html' }).messages[1];
+    assert.match(content, /<em>Exodus<\/em> — 1977/);
+    assert.match(content, /<em>Survival<\/em> — 1979/);
 });
 
 test('chart table cells preserve literal Markdown syntax', t => {

@@ -159,7 +159,12 @@ for (const format of ['markdown', 'html', 'pdf']) {
             await page.goto('https://chatgpt.com/export.html');
             const graphics = page.getByRole('img', { name: /Marley concert graphic/ });
             await expect(graphics).toHaveCount(4);
+            const slides = page.locator('.widget-grid').filter({ hasText: 'THE WAILERS LIVE · 01' });
+            await expect(slides.locator('.widget-grid-item')).toHaveCount(4);
             await expect.poll(() => graphics.evaluateAll(images => images.map(image => image.naturalWidth))).toEqual([30, 31, 32, 33]);
+            const chartRow = page.getByRole('row').filter({ hasText: 'Waiting in Vain' });
+            await expect(chartRow.getByRole('cell')).toHaveText('~12M');
+            await expect(chartRow.locator('.widget-chart-bars > span')).toHaveAttribute('style', /width:48%/);
             const sleeves = page.locator('.widget-grid').filter({ hasText: 'Catch a Fire' });
             await expect(sleeves.locator('.widget-grid-item')).toHaveCount(9);
             await expect.poll(() => sleeves.getByRole('img').evaluateAll(images =>

@@ -1340,6 +1340,10 @@
                     const wide = node.style.getPropertyValue('--grid-item-column').trim() === `span ${widgetGridColumns(node.parentElement)}`;
                     return `<div class="widget-grid-item${wide ? ' widget-grid-full' : ''}">${content}</div>`;
                 }
+                if (component === 'carousel') {
+                    return `<div class="widget-grid" style="--widget-columns:2">${content}</div>`;
+                }
+                if (component === 'carousel-item') return `<div class="widget-grid-item">${content}</div>`;
                 return `<div>${content}</div>`;
             }
 
@@ -1485,7 +1489,26 @@
                     cell.textContent.trim() === cell.firstElementChild.textContent.trim() ? cell.firstElementChild : cell);
         }
 
-        function prepareWidgetChartTables(containers) {
+        function widgetChartBars(item) {
+            return queryAll(item, 'div[data-d-component="box"][style]').filter(bar =>
+                !bar.children.length && !normalizeWhitespace(bar.textContent) && !bar.closest('p') &&
+                bar.style.backgroundColor && /^\d+(?:\.\d+)?(?:%|px)$/.test(bar.style.width) &&
+                /^\d+(?:\.\d+)?(?:%|px)$/.test(bar.style.height));
+        }
+
+        function widgetChartGraphic(bars) {
+            const segments = bars.map(({ style }) => {
+                const width = parseFloat(style.width);
+                const color = style.backgroundColor.trim();
+                const fill = color === 'var(--color-surface-tertiary)' ? '#d1d5db' :
+                    /^rgb\(\d{1,3}, \d{1,3}, \d{1,3}\)$/.test(color) ? color : '#329e86';
+                const size = style.width.endsWith('%') ? `${Math.min(width, 100)}%` : `${width}px`;
+                return `<span style="width:${size};background:${fill}"></span>`;
+            });
+            return `<span class="widget-chart-bars" aria-hidden="true">${segments.join('')}</span>`;
+        }
+
+        function prepareWidgetChartTables(containers, format, replacements) {
             for (const container of containers.reverse()) {
                 const groups = [];
                 let run = [];
@@ -1494,19 +1517,29 @@
                     const row = matches(item, '[data-d-component="row"]') ? item :
                         matches(item, '[data-d-component="box"]') ? item.firstElementChild : null;
                     const cells = matches(row, '[data-d-component="row"]') ? widgetMetricCells(row) : [];
-                    const hasBar = cells.length === 2 && cells.every(cell => matches(cell, 'p') && !cell.querySelector('br, code, math')) &&
+                    const isChartRow = cells.length === 2 && cells.every(cell => matches(cell, 'p') && !cell.querySelector('br, code, math')) &&
                         !item.querySelector('img, svg, canvas, video, audio, input, button, a[href], hr, [data-d-component="divider"]') &&
-                        (item === row || Array.from(item.childNodes).every(child => child === row || !normalizeWhitespace(child.textContent))) &&
-                        queryAll(item, 'div[style]').some(bar => !bar.children.length && !normalizeWhitespace(bar.textContent) &&
-                            !bar.closest('p') && /^\d+(?:\.\d+)?(?:%|px)$/.test(bar.style.width));
-                    if (hasBar) {
+                        (item === row || Array.from(item.childNodes).every(child => child === row || !normalizeWhitespace(child.textContent)));
+                    const bars = isChartRow ? widgetChartBars(item) : [];
+                    if (bars.length) {
                         if (!run.length) groups.push(run);
-                        run.push({ item, cells });
+                        run.push({ item, cells, bars });
                     } else {
                         run = [];
                     }
                 }
-                for (const group of groups.filter(rows => rows.length > 1)) {
+                for (const group of groups) {
+                    if (format !== 'markdown') {
+                        const rows = group.map(({ cells, bars }) => {
+                            const [label, value] = cells.map(cell => sanitizeHtml(normalizeWhitespace(cell.textContent)));
+                            return `<tr><th scope="row">${label}</th><td>${value}${widgetChartGraphic(bars)}</td></tr>`;
+                        });
+                        const table = `<table class="widget-chart"><thead><tr><th scope="col">Label</th><th scope="col">Value</th></tr></thead><tbody>${rows.join('')}</tbody></table>`;
+                        group[0].item.before(createTextNode(container, addReplacement(replacements, table)));
+                        for (const { item } of group) item.remove();
+                        continue;
+                    }
+                    if (group.length < 2) continue;
                     const table = container.ownerDocument.createElement('table');
                     const header = table.createTHead().insertRow();
                     for (const label of ['Label', 'Value']) {
@@ -1583,11 +1616,9 @@
                 strong.remove();
             });
 
-            if (format === 'markdown') {
-                const containers = widgetElements(INTERFACE_ROOT_SELECTOR);
-                if (matches(clone, INTERFACE_ROOT_SELECTOR)) containers.unshift(clone);
-                prepareWidgetChartTables(containers);
-            }
+            const containers = widgetElements(INTERFACE_ROOT_SELECTOR);
+            if (matches(clone, INTERFACE_ROOT_SELECTOR)) containers.unshift(clone);
+            prepareWidgetChartTables(containers, format, replacements);
             widgetElements('[data-d-component="row"]').forEach(row => {
                 const cells = widgetMetricCells(row);
                 if (cells.length === 2 && cells.every(cell => cell.matches('p, label'))) {
@@ -4993,6 +5024,23 @@
             }
             .widget-grid-full {
                 grid-column: 1 / -1;
+            }
+            .widget-chart td {
+                width: 50%;
+            }
+            .widget-chart-bars {
+                display: flex;
+                gap: 2px;
+                height: .6rem;
+                margin-top: .25rem;
+                background: #e5e7eb;
+                border-radius: .2rem;
+                overflow: hidden;
+                print-color-adjust: exact;
+                -webkit-print-color-adjust: exact;
+            }
+            .widget-chart-bars > span {
+                border-radius: .2rem;
             }
             .sender {
                 font-weight: 700;
