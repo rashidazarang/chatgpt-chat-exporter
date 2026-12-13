@@ -3452,7 +3452,7 @@ function installVirtualizedConversation(window, totalMessages, options = {}) {
     return scroller;
 }
 
-test('a virtualized widget joins the stored branch only when its matching turn is reached', async t => {
+test('Markdown keeps images from mounted and off-screen widgets whose stored replies omit them', async t => {
     const dom = new JSDOM('<!doctype html><title>Marley archive</title><body></body>', {
         url: 'https://chatgpt.com/c/marley-archive',
         pretendToBeVisual: true
@@ -3461,25 +3461,42 @@ test('a virtualized widget joins the stored branch only when its matching turn i
     const { document } = dom.window;
     const ids = Array.from({ length: 8 }, (_, index) => `msg-${index}`);
     const payload = payloadWithMessages(ids);
-    const widget = payload.mapping['node-msg-7'].message;
-    widget.metadata = { model_dil_v2: { fallbackMarkdown: 'Stored Marley archive' } };
     const scroller = installVirtualizedConversation(dom.window, ids.length);
     scroller.scrollTop = scroller.scrollHeight;
     document.querySelector('[data-message-id="msg-7"]').innerHTML =
         '<div data-d-component="card"><label data-d-component="label">Listening-room visitors</label>' +
-        '<input type="number" data-d-component="input" value="120"></div>';
+        '<input type="number" data-d-component="input" value="120">' +
+        '<img alt="Uprising sleeve" src="https://images.example/marley-uprising.png"></div>';
+    assert.ok(document.querySelector('[data-message-id="msg-7"] img'));
     scroller.scrollTop = 0;
+    assert.equal(document.querySelector('[data-message-id="msg-7"]'), null);
+    document.querySelector('[data-message-id="msg-1"]').innerHTML =
+        '<div data-d-component="card"><label data-d-component="label">Listening stations</label>' +
+        '<input type="number" data-d-component="input" value="8">' +
+        '<img alt="Exodus sleeve" src="https://images.example/marley-exodus.png"></div>';
     dom.window.fetch = chatGptBackendStub({ payload }).fetch;
 
     const options = { document, scrollDelay: 0, renderQuiet: 0, awaitStreaming: false };
+    const widget = payload.mapping['node-msg-7'].message;
+    widget.content.parts = ['Stored Marley archive'];
     const stored = await engine.extractConversationFull({ ...options, scroll: false });
+    assert.match(stored.messages[1].content, /^Listening stations\n\n8\b/);
+    assert.ok(stored.messages[1].content.includes('![Exodus sleeve](https://images.example/marley-exodus.png)'));
     assert.equal(stored.messages.at(-1).content, 'Stored Marley archive');
-    const swept = await engine.extractConversationFull(options);
-    assert.equal(swept.source, 'payload');
-    assert.equal(swept.messages.length, ids.length);
-    assert.deepEqual(swept.messages.slice(0, -1), stored.messages.slice(0, -1));
-    assert.equal(swept.messages.at(-1).content, 'Listening-room visitors\n\n120\n\n**Stored reply (may include initial widget values)**\n\nStored Marley archive');
-    assert.equal(scroller.scrollTop, 0);
+
+    const firstWidget = payload.mapping['node-msg-1'].message;
+    for (const markedId of [null, firstWidget.id, widget.id]) {
+        firstWidget.metadata = markedId === firstWidget.id ? { model_dil_v2: {} } : {};
+        widget.metadata = markedId === widget.id ? { model_dil_v2: {} } : {};
+        const swept = await engine.extractConversationFull(options);
+        assert.equal(swept.source, 'payload');
+        assert.equal(swept.messages.length, ids.length);
+        assert.deepEqual(swept.messages.slice(0, -1), stored.messages.slice(0, -1));
+        assert.equal(swept.messages.at(-1).content,
+            'Listening-room visitors\n\n120\n\n![Uprising sleeve](https://images.example/marley-uprising.png)' +
+            '\n\n**Stored reply (may include initial widget values)**\n\nStored Marley archive');
+        assert.equal(scroller.scrollTop, 0);
+    }
 });
 
 test('messages sharing a long opening are both kept', () => {

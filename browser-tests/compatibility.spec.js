@@ -300,7 +300,7 @@ for (const format of ['markdown', 'html', 'pdf']) {
 // Signed-in ChatGPT scrolls its transcript in a flex-direction: column-reverse
 // container (verified live 2026-09-27): scrollTop is 0 at the newest turn and
 // negative above it, in every engine. A virtualizer mounts one screenful.
-function reversedTranscript(total) {
+function reversedTranscript(total, widgetImages = {}) {
     return `<!doctype html><html><head><meta charset="utf-8"><title>Reversed transcript - ChatGPT</title></head><body style="margin:0">
 <main><div id="scroller" data-app-action-timeline-scroll role="presentation" style="display:flex;flex-direction:column-reverse;overflow-y:auto;height:300px">
 <div id="inner" style="position:relative;flex:none;height:${total * 100}px"></div></div></main>
@@ -309,6 +309,7 @@ function reversedTranscript(total) {
     const scroller = document.getElementById('scroller');
     const inner = document.getElementById('inner');
     const mounted = new Map();
+    const widgetImages = ${JSON.stringify(widgetImages)};
     const render = () => {
         const offset = scroller.scrollTop + scroller.scrollHeight - scroller.clientHeight;
         for (let i = 0; i < ${total}; i++) {
@@ -323,7 +324,22 @@ function reversedTranscript(total) {
                 unit.setAttribute('data-chatgpt-search-message-ids', 'm-' + i);
                 const text = document.createElement('p');
                 text.textContent = 'Message number ' + i + ' of the reversed transcript.';
-                unit.appendChild(text);
+                const graphic = widgetImages[i];
+                if (graphic) {
+                    const card = document.createElement('div');
+                    card.dataset.dComponent = 'card';
+                    const image = document.createElement('img');
+                    image.dataset.dComponent = 'svg';
+                    image.alt = graphic.alt;
+                    image.src = 'data:image/svg+xml,' + encodeURIComponent(
+                        '<svg xmlns="http://www.w3.org/2000/svg" width="' + graphic.width +
+                        '" height="20"><rect width="100%" height="100%" fill="green"/></svg>'
+                    );
+                    card.append(text, image);
+                    unit.appendChild(card);
+                } else {
+                    unit.appendChild(text);
+                }
                 turn.appendChild(unit);
                 inner.appendChild(turn);
                 mounted.set(i, turn);
@@ -359,6 +375,35 @@ test('signed-in ChatGPT: a sweep reads a column-reverse transcript from its olde
     expect(result.senders).toEqual(Array.from({ length: total }, (unused, index) => index % 2 ? 'assistant' : 'user'));
     expect(result.complete).toBe(true);
     expect(result.after).toBe(0);
+    expect(errors).toEqual([]);
+});
+
+test('signed-in Markdown downloads include images from off-screen widgets missing from the stored reply', async ({ page }) => {
+    const payload = conversation(8);
+    for (const [node, { message }] of Object.entries(payload.mapping)) {
+        message.id = 'm-' + node.slice(1);
+    }
+    const widgetImages = {
+        1: { alt: 'Exodus sleeve', width: 30 },
+        7: { alt: 'Uprising sleeve', width: 31 }
+    };
+    const errors = await mount(page, { html: reversedTranscript(8, widgetImages), payload });
+    await expect(page.getByAltText('Uprising sleeve')).toHaveCount(1);
+    await expect(page.getByAltText('Exodus sleeve')).toHaveCount(0);
+
+    const downloading = page.waitForEvent('download');
+    await page.evaluate(async () => {
+        await window.ChatExporterEngine.exportConversationFull({
+            format: 'markdown', scrollDelay: 100, historyWait: 300, awaitStreaming: false, notify: false
+        });
+    });
+    const download = await downloading;
+    const markdown = await downloadedText(download);
+    const files = readZip(await fs.readFile(await download.path()));
+    expect(markdown).toContain('![Exodus sleeve](images/image-001.png)');
+    expect(markdown).toContain('![Uprising sleeve](images/image-002.png)');
+    expect(files.get('images/image-001.png').readUInt32BE(16)).toBe(30);
+    expect(files.get('images/image-002.png').readUInt32BE(16)).toBe(31);
     expect(errors).toEqual([]);
 });
 

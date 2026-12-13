@@ -2031,11 +2031,13 @@
         // description of the feature (openui.com, 2026-10-08) and is unverified
         // against a live payload, so any `model_dil*` key is read, and a reply
         // without a fallback is converted from its source (renderDilSource).
+        const DIL_METADATA_KEY = /^model_dil(?:_v\d+)?$/;
+
         function dilFallbackMarkdown(message) {
             const metadata = message?.metadata;
             if (!metadata || typeof metadata !== 'object') return '';
             for (const key of Object.keys(metadata)) {
-                if (!/^model_dil(?:_v\d+)?$/.test(key)) continue;
+                if (!DIL_METADATA_KEY.test(key)) continue;
                 const dil = metadata[key];
                 const fallback = dil && typeof dil === 'object' ? (dil.fallbackMarkdown ?? dil.fallback_markdown) : null;
                 if (typeof fallback === 'string' && fallback.trim()) return fallback;
@@ -2533,8 +2535,7 @@
         }
 
         function isPayloadInterfaceReply(message) {
-            if (message.author?.role !== 'assistant') return false;
-            if (dilFallbackMarkdown(message)) return true;
+            if (Object.entries(message.metadata || {}).some(([key, value]) => DIL_METADATA_KEY.test(key) && value)) return true;
             const source = payloadContentText(message.content);
             return mayHoldDilSource(source) && parseDil(source).evidence;
         }
@@ -4375,6 +4376,7 @@
             // the reason for the return pass below.
             const pendingKeys = new Set();
             let messageSelector = null;
+            const inspectedAssistants = new Set();
             // Returns how many turns on screen are not readable yet. Only those
             // are worth a second look: a turn that never fills in — an
             // interrupted reply's empty unit — once made every later step wait
@@ -4386,7 +4388,12 @@
                     let interfaceId;
                     if (state.renderedInterfaces) {
                         interfaceId = renderedInterfaceMessageId(messageElement, provider, options.assistantIds);
-                        if (!options.interfaceIds.has(interfaceId) || state.renderedInterfaces.has(interfaceId)) return;
+                        if (!interfaceId || state.renderedInterfaces.has(interfaceId)) return;
+                        if (!options.interfaceIds.has(interfaceId) && isValidMessage(messageElement, provider) &&
+                            !hasRenderedInterface(messageScope(messageElement, provider))) {
+                            inspectedAssistants.add(interfaceId);
+                            return;
+                        }
                     }
                     const key = messageKey(messageElement, provider, state.container);
                     if (seenKeys.has(key)) return;
@@ -4394,6 +4401,7 @@
                     // a message seen empty must stay eligible for a later pass —
                     // marking it seen here would drop it from the export for good.
                     if (isValidMessage(messageElement, provider) && captureMessage(state, messageElement, provider, format, interfaceId)) {
+                        if (interfaceId) inspectedAssistants.add(interfaceId);
                         seenKeys.add(key);
                         pendingKeys.delete(key);
                         return;
@@ -4403,8 +4411,10 @@
                 });
                 return waiting;
             };
-            const allInterfacesCaptured = () => state.renderedInterfaces !== null &&
-                state.renderedInterfaces.size === options.interfaceIds.size;
+            // Stored markers identify some widgets. Inspect the other eligible
+            // assistant turns as well before ending a sweep early.
+            const allAssistantsInspected = () => state.renderedInterfaces !== null &&
+                inspectedAssistants.size === options.assistantIds.size;
 
             // An export must not be able to hang the page: every phase runs against
             // one wall-clock budget, however slow the provider is.
@@ -4505,7 +4515,7 @@
                 }
 
                 capture();
-                if (allInterfacesCaptured()) return scroller;
+                if (allAssistantsInspected()) return scroller;
 
                 // Sweep down in overlapping steps, capturing whatever the
                 // virtualizer renders at each stop. Progress is judged by messages
@@ -4538,7 +4548,7 @@
 
                     reportProgress(scroller);
                     emitProgress({ ...describe('sweep'), percent: sweepPercent(scroller) });
-                    if (allInterfacesCaptured()) return scroller;
+                    if (allAssistantsInspected()) return scroller;
 
                     if (scroller.scrollTop > beforeTop || state.messages.length > beforeCount) {
                         stalls = 0;
@@ -4595,7 +4605,7 @@
 
                 let stalls = 0;
                 let guard = 0;
-                while (guard++ < maxScrollSteps && !outOfTime() && !allInterfacesCaptured()) {
+                while (guard++ < maxScrollSteps && !outOfTime() && !allAssistantsInspected()) {
                     await awaitVisible();
                     const current = reattach(scroller);
                     if (!current) break;
@@ -4615,7 +4625,7 @@
                     // batch of older history lands, rather than sitting at 99%
                     // while half the conversation is still to come.
                     emitProgress({ ...describe('sweep'), percent: sweepPercent(scroller, true) });
-                    if (allInterfacesCaptured()) return scroller;
+                    if (allAssistantsInspected()) return scroller;
 
                     if (scroller.scrollTop < beforeTop || state.messages.length > beforeCount) {
                         stalls = 0;
@@ -4634,7 +4644,7 @@
             };
 
             if (state.renderedInterfaces) capture();
-            if (container && !allInterfacesCaptured()) {
+            if (container && !allAssistantsInspected()) {
                 const originalTop = container.scrollTop;
                 let scroller = container;
 
@@ -4674,7 +4684,7 @@
                         renderedInterfaces: state.renderedInterfaces
                     });
                     if (conversation) {
-                        if (!settled && state.renderedInterfaces.size) conversation.complete = false;
+                        if (!settled || !sweptInTime) conversation.complete = false;
                         const last = conversation.messages.at(-1);
                         emitProgress({
                             ...describe('done'), percent: 100, messages: conversation.messages.length, complete: conversation.complete,
