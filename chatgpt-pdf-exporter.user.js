@@ -1841,6 +1841,47 @@
                 matches(node, INTERFACE_ROOT_SELECTOR) && !node.closest(hidden));
         }
 
+        function widgetDiagnosticMarkup(root) {
+            let remaining = 32;
+            const describe = (element, depth) => {
+                if (remaining-- <= 0 || depth > 7) return '<!-- truncated -->';
+                const tag = element.localName;
+                if (!/^(?:a|article|button|canvas|div|figure|h[1-6]|img|input|label|li|p|section|span|strong|svg|table|tbody|td|tr|ul|ol)$/.test(tag)) {
+                    return '<!-- element omitted -->';
+                }
+                const component = element.getAttribute('data-d-component');
+                const attributes = [
+                    /^(?:box|card|carousel|carousel-item|grid|grid-item|row|text|caption|title|image|svg|slider|input|label|button|pressable|divider|icon|spacer)$/.test(component)
+                        ? ` data-d-component="${component}"` : '',
+                    ...['data-message-id', 'data-message-uuid', 'data-chatgpt-search-message-ids', 'data-chatgpt-search-unit-key', 'data-turn-key', 'src']
+                        .filter(name => element.hasAttribute(name)).map(name => ` ${name}="[redacted]"`),
+                    ...['data-message-author-role', 'data-message-role']
+                        .filter(name => /^(?:assistant|user)$/.test(element.getAttribute(name)))
+                        .map(name => ` ${name}="${element.getAttribute(name)}"`),
+                    element.hasAttribute('hidden') ? ' hidden' : '',
+                    element.getAttribute('aria-hidden') === 'true' ? ' aria-hidden="true"' : ''
+                ].join('');
+                if (tag === 'img' || tag === 'input') return `<${tag}${attributes}>`;
+                const children = [];
+                for (const child of element.children) {
+                    children.push(describe(child, depth + 1));
+                    if (remaining <= 0) break;
+                }
+                return `<${tag}${attributes}>${children.join('')}</${tag}>`;
+            };
+            return describe(root, 0);
+        }
+
+        function widgetDiagnosticTrace(error) {
+            const name = /^(?:Error|TypeError|RangeError|ReferenceError|SyntaxError|InvalidStateError|SecurityError)$/.test(error?.name)
+                ? error.name : 'Error';
+            const frames = String(error?.stack || '').split('\n').flatMap(line => {
+                const frame = /(?:\bat\s+|^)([\w$.<>]+)[ (@].*?:(\d+):(\d+)\)?$/.exec(line.trim());
+                return frame ? [`${frame[1]}:${frame[2]}:${frame[3]}`] : [];
+            }).slice(0, 6);
+            return [name, ...frames].join(' → ');
+        }
+
         function captureMessage(state, messageElement, provider, format, interfaceId) {
             const key = messageKey(messageElement, provider, state.container);
             if (state.seen.has(key)) return true;
@@ -3923,6 +3964,24 @@
             conversation.unfinishedMessages = hasUnfinishedPayloadMessages(entries);
             conversation.complete = conversation.unreachedMessages === 0 && conversation.unresolvedReports === 0 && !conversation.unfinishedMessages;
             conversation.metadataStatus = 'enriched';
+            if (options.missingWidgetSnapshots?.size) {
+                const exportedNumbers = new Map(Array.from(exportedEntries, ([message, entry]) => [entry, message.index + 1]));
+                conversation.missingWidgetSnapshots = entries.flatMap((entry, index) => {
+                    const issue = options.missingWidgetSnapshots.get(String(entry.message.id || entry.nodeId));
+                    if (!issue) return [];
+                    const stored = entry.message;
+                    const metadataKeys = Object.keys(stored.metadata || {}).filter(key => DIL_METADATA_KEY.test(key));
+                    const source = payloadContentText(stored.content);
+                    return [{
+                        ...issue, branchPosition: index + 1, messageNumber: exportedNumbers.get(entry),
+                        metadataKeys, hasFallback: Boolean(dilFallbackMarkdown(stored)), sourceLength: source.length,
+                        hasInterfaceSource: mayHoldDilSource(source) && parseDil(source).evidence
+                    }];
+                });
+                conversation.widgetScanStatus = options.widgetScanStatus;
+                conversation.widgetScanEvidence = options.widgetScanEvidence;
+                conversation.complete = false;
+            }
 
             if (options.includeVariants === true) {
                 // Paired by identity: an entry that rendered nothing would shift
@@ -4389,6 +4448,11 @@
             const pendingKeys = new Set();
             let messageSelector = null;
             const inspectedAssistants = new Set();
+            const reachedWidgetTurns = new Map();
+            const unmatchedWidgetTurns = new Map();
+            const widgetCaptureFailures = new Map();
+            let widgetSample = '';
+            let assistantSample = '';
             // Returns how many turns on screen are not readable yet. Only those
             // are worth a second look: a turn that never fills in — an
             // interrupted reply's empty unit — once made every later step wait
@@ -4400,9 +4464,22 @@
                     let interfaceId;
                     if (state.renderedInterfaces) {
                         interfaceId = renderedInterfaceMessageId(messageElement, provider, options.assistantIds);
+                        const scope = messageScope(messageElement, provider);
+                        for (const id of providerIds(providerMessageId(messageElement, provider))) {
+                            if (id !== interfaceId && options.interfaceIds.has(id) && !unmatchedWidgetTurns.has(id)) {
+                                unmatchedWidgetTurns.set(id, widgetDiagnosticMarkup(scope));
+                            }
+                        }
                         if (!interfaceId || state.renderedInterfaces.has(interfaceId)) return;
-                        if (!options.interfaceIds.has(interfaceId) && isValidMessage(messageElement, provider) &&
-                            !hasRenderedInterface(messageScope(messageElement, provider))) {
+                        const hasWidget = hasRenderedInterface(scope);
+                        if (!assistantSample) assistantSample = widgetDiagnosticMarkup(scope);
+                        if (options.interfaceIds.has(interfaceId) || hasWidget) {
+                            const previous = reachedWidgetTurns.get(interfaceId);
+                            if (!previous || (hasWidget && !previous.hasWidget)) {
+                                reachedWidgetTurns.set(interfaceId, { hasWidget, markup: widgetDiagnosticMarkup(scope) });
+                            }
+                            if (hasWidget && !widgetSample) widgetSample = reachedWidgetTurns.get(interfaceId).markup;
+                        } else if (!hasWidget && isValidMessage(messageElement, provider)) {
                             inspectedAssistants.add(interfaceId);
                             return;
                         }
@@ -4412,7 +4489,14 @@
                     // A virtualizer mounts the turn before it fills in the text, so
                     // a message seen empty must stay eligible for a later pass —
                     // marking it seen here would drop it from the export for good.
-                    if (isValidMessage(messageElement, provider) && captureMessage(state, messageElement, provider, format, interfaceId)) {
+                    let captured = false;
+                    try {
+                        captured = isValidMessage(messageElement, provider) && captureMessage(state, messageElement, provider, format, interfaceId);
+                    } catch (error) {
+                        if (!interfaceId) throw error;
+                        widgetCaptureFailures.set(interfaceId, widgetDiagnosticTrace(error));
+                    }
+                    if (captured) {
                         if (interfaceId) inspectedAssistants.add(interfaceId);
                         seenKeys.add(key);
                         pendingKeys.delete(key);
@@ -4690,10 +4774,29 @@
             }));
             if (options.interfacePayload) {
                 try {
+                    const missingWidgetSnapshots = new Map();
+                    for (const id of new Set([...options.interfaceIds, ...reachedWidgetTurns.keys()])) {
+                        if (state.renderedInterfaces.has(id)) continue;
+                        const turn = reachedWidgetTurns.get(id);
+                        const trace = widgetCaptureFailures.get(id);
+                        const reason = trace ? 'Widget capture threw an error' :
+                            turn?.hasWidget ? 'Widget was visible but no snapshot was captured' :
+                                turn ? 'Matching turn was reached but no widget was visible' :
+                                    unmatchedWidgetTurns.has(id) ? 'Message ID was seen but the turn could not be matched' : 'Matching turn was not reached';
+                        missingWidgetSnapshots.set(id, { reason, markup: turn?.markup || unmatchedWidgetTurns.get(id), trace });
+                    }
                     const conversation = await renderConversationFromPayload(options.interfacePayload, doc, provider, {
                         ...options,
                         metadataDeadline: Math.min(options.outerDeadline, now(win) + (options.metadataMaxDuration ?? METADATA_MAX_DURATION)),
-                        renderedInterfaces: state.renderedInterfaces
+                        renderedInterfaces: state.renderedInterfaces,
+                        missingWidgetSnapshots,
+                        widgetScanStatus: options.scroll === false ? 'disabled' :
+                            !container ? 'no scroll container found' : !sweptInTime ? 'time limit reached' : 'enabled',
+                        widgetScanEvidence: {
+                            selector: messageSelector,
+                            matchedAssistants: inspectedAssistants.size, eligibleAssistants: options.assistantIds.size,
+                            capturedWidgets: state.renderedInterfaces.size, widgetSample, assistantSample
+                        }
                     });
                     if (conversation) {
                         if (!settled || !sweptInTime) conversation.complete = false;
@@ -4955,6 +5058,8 @@
             if (conversation.complete === false) {
                 lines.push(`> ${incompleteNotice(conversation)}\n`);
             }
+            const report = widgetDiagnosticReport(conversation);
+            if (report) lines.push('**Widget diagnostic report**\n', '```text', report, '```\n');
 
             conversation.messages.forEach(message => {
                 const timestamp = message.timestamp ? ` · ${message.timestamp}` : '';
@@ -4966,14 +5071,41 @@
 
         function incompleteNotice(conversation) {
             return 'Chat Exporter: this export may be incomplete.' +
+                (conversation.missingWidgetSnapshots?.length ?
+                    ` ${conversation.missingWidgetSnapshots.length} widget snapshot(s) could not be captured. See the widget diagnostic report.` : '') +
                 (conversation.unresolvedReports ? ` ${conversation.unresolvedReports} Deep Research report(s) could not be recovered.` : '') +
                 (conversation.invalidPayload ? ' The stored conversation branch could not be validated; only the page was captured.' : '') +
                 (conversation.unfinishedMessages ? ' A response was unfinished in the stored conversation.' : '') +
                 ' Compare it with the original conversation before relying on it.';
         }
 
+        function widgetDiagnosticReport(conversation, format = 'markdown') {
+            const missing = conversation.missingWidgetSnapshots;
+            if (!missing?.length) return '';
+            const scan = conversation.widgetScanEvidence;
+            return [
+                `Chat Exporter ${conversation.version} · ${conversation.providerLabel} · ${format}`,
+                `Messages exported: ${conversation.messages.length} of ${conversation.expectedMessages}`,
+                `Scroll scan: ${conversation.widgetScanStatus}`,
+                `DOM selector: ${scan.selector || '(none matched)'}`,
+                `Assistant records inspected: ${scan.matchedAssistants} of ${scan.eligibleAssistants}`,
+                `Widget snapshots captured: ${scan.capturedWidgets}`,
+                `Missing widget snapshots: ${missing.length}`,
+                ...missing.flatMap(({ branchPosition, messageNumber, reason, metadataKeys, hasFallback, sourceLength, hasInterfaceSource, markup, trace }) => [
+                    `- Stored branch position ${branchPosition}${messageNumber ? ` (exported message ${messageNumber})` : ''}: ${reason}.`,
+                    `  Payload: ${metadataKeys.join(', ') || 'no widget metadata key'}; fallback ${hasFallback ? 'present' : 'absent'}; ${sourceLength} source characters; interface markup ${hasInterfaceSource ? 'detected' : 'not detected'}.`,
+                    ...(messageNumber ? [] : ['  This stored record had no standalone message in the export.']),
+                    ...(trace ? [`  Capture trace (file paths and error text omitted): ${trace}`] : []),
+                    markup ? `  Redacted DOM: ${markup}` : '  DOM: no matching element available to capture.'
+                ]),
+                ...(scan.widgetSample ? ['', `Reference widget DOM from the same scan (redacted): ${scan.widgetSample}`] :
+                    scan.assistantSample ? ['', `Reference assistant turn from the same scan (redacted): ${scan.assistantSample}`] : [])
+            ].join('\n');
+        }
+
         function renderHtmlDocument(conversation, options = {}) {
             const isPdf = options.format === 'pdf';
+            const report = widgetDiagnosticReport(conversation, options.format);
             const source = sanitizeHtml(conversation.sourceUrl);
             const sourceMarkup = source
                 ? `<a href="${source}">${sanitizeHtml(conversation.sourceLabel)}</a>`
@@ -5153,6 +5285,7 @@
     <body>
         ${pdfInstructions}
         ${conversation.complete === false ? `<p class="instructions">${sanitizeHtml(incompleteNotice(conversation))}</p>` : ''}
+        ${report ? `<details><summary>Widget diagnostic report</summary><pre>${sanitizeHtml(report)}</pre></details>` : ''}
         <div class="header">
             <h1>${title}</h1>
             <div class="metadata">
@@ -5424,6 +5557,60 @@
             }
         }
 
+        function showWidgetDiagnostic(doc, report, notice) {
+            const dialog = doc.createElement('dialog');
+            if (typeof dialog.showModal !== 'function') return false;
+            dialog.setAttribute('data-chat-exporter-ui', '');
+            dialog.setAttribute('aria-label', 'Widget diagnostic report');
+            dialog.style.cssText = 'box-sizing:border-box;width:min(760px,94vw);max-height:90vh;padding:24px;' +
+                'border:1px solid #d97706;border-top:6px solid #d97706;border-radius:12px;' +
+                'background:#fff;color:#161616;box-shadow:0 12px 48px #0006;font:15px/1.5 system-ui,sans-serif';
+
+            const heading = doc.createElement('h2');
+            heading.textContent = 'Export incomplete';
+            heading.style.cssText = 'font:700 24px/1.2 system-ui,sans-serif;margin:0 0 12px;color:#92400e';
+            const explanation = doc.createElement('p');
+            explanation.textContent = notice + ' Copy the diagnostic report into your bug report.';
+            explanation.style.margin = '0 0 16px';
+            const field = doc.createElement('textarea');
+            field.setAttribute('aria-label', 'Widget diagnostic report text');
+            field.readOnly = true;
+            field.rows = 10;
+            field.cols = 64;
+            field.style.cssText = 'box-sizing:border-box;display:block;width:100%;padding:12px;border:1px solid #a3a3a3;' +
+                'border-radius:8px;background:#f5f5f5;color:#161616;font:13px/1.45 monospace;resize:vertical';
+            field.value = report;
+
+            const actions = doc.createElement('div');
+            actions.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-top:16px';
+            const copy = doc.createElement('button');
+            copy.textContent = 'Copy report';
+            copy.style.cssText = 'padding:8px 14px;border:1px solid #78350f;border-radius:7px;background:#92400e;color:#fff;font-weight:600;cursor:pointer';
+            const close = doc.createElement('button');
+            close.textContent = 'Close';
+            close.style.cssText = 'padding:8px 14px;border:1px solid #a3a3a3;border-radius:7px;background:#fff;color:#161616;cursor:pointer';
+            const status = doc.createElement('span');
+            status.setAttribute('role', 'status');
+            copy.addEventListener('click', async () => {
+                try {
+                    await doc.defaultView.navigator.clipboard.writeText(report);
+                    status.textContent = ' Report copied.';
+                } catch (error) {
+                    field.focus();
+                    field.select();
+                    status.textContent = ' Report selected. Use your keyboard shortcut to copy it.';
+                }
+            });
+            close.addEventListener('click', () => dialog.close());
+            dialog.addEventListener('close', () => dialog.remove(), { once: true });
+
+            actions.append(copy, ' ', close, status);
+            dialog.append(heading, explanation, field, actions);
+            doc.body.append(dialog);
+            dialog.showModal();
+            return true;
+        }
+
         function finishExport(doc, conversation, format, options) {
             if (conversation.messages.length === 0) {
                 const message = 'No messages found. The page structure may have changed.';
@@ -5466,15 +5653,21 @@
             // where the reader will see it.
             if (conversation.complete === false && options.notify !== false) {
                 const win = getWindow(doc);
-                const message = `Chat Exporter: this export may be incomplete — ${conversation.messages.length} messages captured` +
-                    (conversation.expectedMessages ? ` of ${conversation.expectedMessages} in the conversation` : '') +
-                    (conversation.missedMessages ? `, ${conversation.missedMessages} turn(s) never finished rendering` : '') +
-                    (conversation.unreachedMessages ? `, ${conversation.unreachedMessages} never reached by the scroll sweep` : '') +
-                    (conversation.unresolvedReports ? `, ${conversation.unresolvedReports} Deep Research report(s) unavailable` : '') +
-                    (conversation.recoveredMessages ? `, ${conversation.recoveredMessages} recovered from ChatGPT's record` : '') +
-                    '.\n\nKeep the ChatGPT tab in the foreground while exporting, then try again' +
-                    (conversation.unreachedMessages ? ' with a larger maxDuration' : '') + '.';
-                if (typeof win?.alert === 'function') win.alert(message);
+                const report = widgetDiagnosticReport(conversation, format);
+                if (report) {
+                    const notice = incompleteNotice(conversation);
+                    if (!showWidgetDiagnostic(doc, report, notice) && typeof win?.alert === 'function') win.alert(notice);
+                } else {
+                    const message = `Chat Exporter: this export may be incomplete — ${conversation.messages.length} messages captured` +
+                        (conversation.expectedMessages ? ` of ${conversation.expectedMessages} in the conversation` : '') +
+                        (conversation.missedMessages ? `, ${conversation.missedMessages} turn(s) never finished rendering` : '') +
+                        (conversation.unreachedMessages ? `, ${conversation.unreachedMessages} never reached by the scroll sweep` : '') +
+                        (conversation.unresolvedReports ? `, ${conversation.unresolvedReports} Deep Research report(s) unavailable` : '') +
+                        (conversation.recoveredMessages ? `, ${conversation.recoveredMessages} recovered from ChatGPT's record` : '') +
+                        '.\n\nKeep the ChatGPT tab in the foreground while exporting, then try again' +
+                        (conversation.unreachedMessages ? ' with a larger maxDuration' : '') + '.';
+                    if (typeof win?.alert === 'function') win.alert(message);
+                }
             }
 
             return { conversation, content, filename, files };

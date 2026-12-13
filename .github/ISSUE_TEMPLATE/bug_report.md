@@ -27,6 +27,7 @@ A clear and concise description of what you expected to happen.
 - Conversation type (stored, temporary, shared, project):
 - Approximate message count; images or Deep Research involved:
 - Was the tab visible throughout export?
+- Widget diagnostic report (paste the copyable report if the exporter displayed one):
 
 **Safe reproduction**
 Prefer synthetic example messages. Redact titles and URLs from selector-doctor output. Never include cookies, tokens, signed download links, or private conversation captures. See SECURITY.md for private vulnerability reporting.

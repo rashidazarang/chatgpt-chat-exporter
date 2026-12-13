@@ -391,6 +391,29 @@ test('signed-in Markdown downloads include images from off-screen widgets missin
     await expect(page.getByAltText('Uprising sleeve')).toHaveCount(1);
     await expect(page.getByAltText('Exodus sleeve')).toHaveCount(0);
 
+    payload.mapping.n1.message.metadata.model_dil_v2 = {};
+    await page.evaluate(async () => {
+        Object.defineProperty(navigator, 'clipboard', {
+            value: { writeText: async report => { window.copiedWidgetReport = report; } }
+        });
+        await window.ChatExporterEngine.exportConversationFull({
+            format: 'markdown', scroll: false, awaitStreaming: false, download: false
+        });
+    });
+    const dialog = page.getByRole('dialog', { name: 'Widget diagnostic report' });
+    await expect(dialog.getByRole('heading', { name: 'Export incomplete' })).toBeVisible();
+    await expect(dialog).toHaveCSS('border-top-width', '6px');
+    const report = await dialog.getByRole('textbox').inputValue();
+    expect(report).toContain('Missing widget snapshots: 1');
+    expect(report).toContain('Stored branch position 2 (exported message 2): Matching turn was not reached.');
+    expect(report).toContain('Reference widget DOM from the same scan (redacted)');
+    expect(report).not.toContain('Exodus sleeve');
+    await dialog.getByRole('button', { name: 'Copy report' }).click();
+    expect(await page.evaluate(() => window.copiedWidgetReport)).toBe(report);
+    await dialog.getByRole('button', { name: 'Close' }).click();
+    await expect(dialog).toHaveCount(0);
+
+    delete payload.mapping.n1.message.metadata.model_dil_v2;
     const downloading = page.waitForEvent('download');
     await page.evaluate(async () => {
         await window.ChatExporterEngine.exportConversationFull({

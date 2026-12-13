@@ -3461,7 +3461,7 @@ test('Markdown keeps images from mounted and off-screen widgets whose stored rep
     const { document } = dom.window;
     const ids = Array.from({ length: 8 }, (_, index) => `msg-${index}`);
     const payload = payloadWithMessages(ids);
-    const scroller = installVirtualizedConversation(dom.window, ids.length);
+    const scroller = installVirtualizedConversation(dom.window, ids.length, { clientHeight: 400 });
     scroller.scrollTop = scroller.scrollHeight;
     document.querySelector('[data-message-id="msg-7"]').innerHTML =
         '<div data-d-component="card"><label data-d-component="label">Listening-room visitors</label>' +
@@ -3484,12 +3484,35 @@ test('Markdown keeps images from mounted and off-screen widgets whose stored rep
     assert.ok(stored.messages[1].content.includes('![Exodus sleeve](https://images.example/marley-exodus.png)'));
     assert.equal(stored.messages.at(-1).content, 'Stored Marley archive');
 
+    widget.metadata = { model_dil_v2: {} };
+    const missingMountedWidget = payload.mapping['node-msg-3'].message;
+    missingMountedWidget.metadata = { model_dil_v2: {} };
+    const partial = await engine.exportConversationFull({
+        ...options, scroll: false, download: false, notify: false
+    });
+    assert.equal(partial.conversation.complete, false);
+    assert.deepEqual(partial.conversation.messages, stored.messages);
+    assert.match(partial.content, /this export may be incomplete/);
+    const report = partial.content.match(/```text\n([\s\S]+?)\n```/)[1];
+    assert.match(report, /Messages exported: 8 of 8/);
+    assert.match(report, /Scroll scan: disabled/);
+    assert.match(report, /Missing widget snapshots: 2/);
+    assert.match(report, /Stored branch position 4 \(exported message 4\): Matching turn was reached but no widget was visible/);
+    assert.match(report, /Stored branch position 8 \(exported message 8\): Matching turn was not reached/);
+    assert.match(report, /Payload: model_dil_v2; fallback absent; \d+ source characters; interface markup not detected/);
+    assert.match(report, /Redacted DOM: <div data-message-id="\[redacted\]" data-message-author-role="assistant"><p><\/p><\/div>/);
+    assert.match(report, /Reference widget DOM from the same scan \(redacted\):.*data-d-component="card"/);
+    assert.doesNotMatch(report, /Marley|msg-|https?:|Exodus/);
+    missingMountedWidget.metadata = {};
+
     const firstWidget = payload.mapping['node-msg-1'].message;
     for (const markedId of [null, firstWidget.id, widget.id]) {
         firstWidget.metadata = markedId === firstWidget.id ? { model_dil_v2: {} } : {};
         widget.metadata = markedId === widget.id ? { model_dil_v2: {} } : {};
         const swept = await engine.extractConversationFull(options);
         assert.equal(swept.source, 'payload');
+        assert.equal(swept.complete, true);
+        assert.equal(swept.missingWidgetSnapshots, undefined);
         assert.equal(swept.messages.length, ids.length);
         assert.deepEqual(swept.messages.slice(0, -1), stored.messages.slice(0, -1));
         assert.equal(swept.messages.at(-1).content,
@@ -3497,6 +3520,30 @@ test('Markdown keeps images from mounted and off-screen widgets whose stored rep
             '\n\n**Stored reply (may include initial widget values)**\n\nStored Marley archive');
         assert.equal(scroller.scrollTop, 0);
     }
+});
+
+test('a widget capture error keeps the stored reply and reports a redacted DOM and trace', async t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const turn = document.querySelector('[data-message-author-role="assistant"]');
+    turn.dataset.messageId = 'd2';
+    turn.innerHTML = '<div data-d-component="card"><img src="https://images.example/private.png"><p>Private title</p></div>';
+    turn.cloneNode = function failingClone() {
+        throw new TypeError('Private exception text');
+    };
+    dom.window.fetch = chatGptBackendStub({ payload: dilPayload('Stored fallback') }).fetch;
+
+    const result = await engine.exportConversationFull({
+        document, scroll: false, awaitStreaming: false, download: false, notify: false
+    });
+    assert.equal(result.conversation.complete, false);
+    assert.equal(result.conversation.messages[1].content, 'Stored fallback');
+    const report = result.content.match(/```text\n([\s\S]+?)\n```/)[1];
+    assert.match(report, /Widget capture threw an error/);
+    assert.match(report, /TypeError → .*failingClone:\d+:\d+/);
+    assert.match(report, /<img src="\[redacted\]">/);
+    assert.doesNotMatch(report, /Private|Stored fallback|https?:|\/home\//);
 });
 
 test('messages sharing a long opening are both kept', () => {
