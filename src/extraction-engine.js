@@ -526,7 +526,7 @@
     }
 
     function restoreReplacements(value, replacements) {
-        return replacements.reduce((result, replacement) => result.replaceAll(replacement.marker, replacement.value), value);
+        return replacements.reduce((result, replacement) => result.replaceAll(replacement.marker, () => replacement.value), value);
     }
 
     function splitMarkdownFencedBlocks(value) {
@@ -958,6 +958,21 @@
         return sources;
     }
 
+    function svgImageLabel(element) {
+        if (!matches(element, 'img[data-d-component="svg"]')) return '';
+        const source = element.getAttribute('src') || '';
+        const prefix = /^data:image\/svg\+xml(?:;charset=utf-8)?,/i.exec(source);
+        if (!prefix || source.length > 256_000) return '';
+        try {
+            const parser = new (getWindow(element.ownerDocument).DOMParser)();
+            const svg = parser.parseFromString(decodeURIComponent(source.slice(prefix[0].length)), 'image/svg+xml').documentElement;
+            if (svg.localName !== 'svg') return '';
+            return queryAll(svg, 'title, desc, text').map(node => normalizeWhitespace(node.textContent)).filter(Boolean).join(' · ');
+        } catch (error) {
+            return '';
+        }
+    }
+
     function processMedia(clone, format, replacements, mediaSources) {
         queryAll(clone, 'img, canvas, video, audio').forEach(element => {
             if (mediaSources.get(element) === DUPLICATE_MEDIA) {
@@ -965,8 +980,8 @@
                 return;
             }
             const tag = element.tagName.toLowerCase();
-            const alt = normalizeWhitespace(element.getAttribute('alt') || element.getAttribute('aria-label') || element.getAttribute('title') || '');
-            const label = tag === 'img' && alt ? `[Image: ${alt}]` :
+            const alt = normalizeWhitespace(element.getAttribute('alt') || element.getAttribute('aria-label') || element.getAttribute('title') || svgImageLabel(element));
+            const label = tag === 'img' && alt ? `[Image: ${format === 'markdown' ? escapeMarkdownLinkText(sanitizeHtml(alt)) : alt}]` :
                 tag === 'img' ? '[Image]' :
                 tag === 'canvas' ? '[Canvas or chart]' :
                 tag === 'video' ? '[Video]' :
@@ -1185,6 +1200,11 @@
         const tag = node.tagName.toLowerCase();
         if (['script', 'style', 'button', 'svg'].includes(tag)) return '';
         if (tag === 'br') return '\n';
+        if (matches(node, '[data-d-component="divider"]')) return '\n\n---\n\n';
+        if (matches(node, ':is([data-d-component="caption"], [data-d-component="label"], [data-d-component="card"], [data-d-component="box"], [data-d-component="grid-item"], [data-d-component="carousel-item"]):not([data-d-inline])')) {
+            const content = serializeMarkdownChildren(node, context).trim();
+            return content ? `\n\n${content}\n\n` : '';
+        }
 
         // User prompts render inside white-space: pre-wrap containers where
         // every line break and indent is author input; extract them verbatim
@@ -1278,6 +1298,15 @@
         const tag = node.tagName.toLowerCase();
         if (['script', 'style', 'button', 'svg'].includes(tag)) return '';
         if (tag === 'br') return '<br>';
+
+        if (matches(node, '[data-d-component="divider"]')) return '<hr>';
+        if (matches(node, ':is([data-d-component="caption"], [data-d-component="label"]):not([data-d-inline])')) {
+            return `<p>${serializeHtmlChildren(node, replacements)}</p>`;
+        }
+        if (matches(node, INTERFACE_ROOT_SELECTOR + ', [data-d-component="grid-item"], [data-d-component="carousel-item"], [data-d-component="row"]')) {
+            const content = serializeHtmlChildren(node, replacements).trim();
+            return content ? `<div>${content}</div>` : '';
+        }
 
         const content = serializeHtmlChildren(node, replacements);
         const blockTags = new Set(['p', 'ul', 'ol', 'li', 'blockquote', 'strong', 'b', 'em', 'i']);
@@ -1404,17 +1433,103 @@
         return `\n<div class="references"><strong>References:</strong><ol>${items}</ol></div>`;
     }
 
+    const INTERFACE_ROOT_SELECTOR = '[data-d-component="card"], [data-d-component="box"], [data-d-component="grid"], [data-d-component="carousel"]';
+
+    const INTERFACE_INPUT_SELECTOR = 'input[data-d-component="input"]';
+
+    function prepareRenderedInterface(clone, liveInputs, format, replacements) {
+        const hiddenSelector = '[hidden], [aria-hidden="true"]';
+        const widgetElements = selector => queryAll(clone, selector)
+            .filter(element => element.closest(INTERFACE_ROOT_SELECTOR) && !element.closest(hiddenSelector));
+        const textInputTypes = new Set(['text', 'search', 'number', 'email', 'tel', 'url', 'date', 'time',
+            'datetime-local', 'month', 'week', 'color']);
+        widgetElements(INTERFACE_INPUT_SELECTOR).forEach(input => {
+            const liveInput = liveInputs.get(input);
+            if (!liveInput?.value || !textInputTypes.has(liveInput.type)) return;
+            const paragraph = clone.ownerDocument.createElement('p');
+            if (format === 'markdown' && liveInput.type !== 'number') {
+                const literal = liveInput.value.replace(/[!-\/:-@\[-`{-~]/g, '\\$&');
+                paragraph.textContent = addReplacement(replacements, literal);
+            } else {
+                paragraph.textContent = liveInput.value;
+            }
+            input.replaceWith(paragraph);
+        });
+
+        widgetElements('[data-d-component="slider"]').forEach(slider => {
+            const thumbs = queryAll(slider, '[role="slider"]');
+            if (!thumbs.length) return;
+            const paragraph = clone.ownerDocument.createElement('p');
+            const values = thumbs.map(thumb => thumb.getAttribute('aria-valuetext') || thumb.getAttribute('aria-valuenow')).filter(Boolean);
+            const min = thumbs[0].getAttribute('aria-valuemin');
+            const max = thumbs[0].getAttribute('aria-valuemax');
+            const labelRow = slider.previousElementSibling;
+            // Many sliders print their current value next to the label.
+            const visibleValue = labelRow?.querySelector('label ~ p')?.textContent.trim();
+            const repeatsValue = values.length === 1 && visibleValue && (visibleValue === values[0] ||
+                (/^[+-]?\d+(?:\.\d+)?\s*%$/.test(visibleValue) && parseFloat(visibleValue) === Number(values[0])));
+            const range = min !== null && max !== null ? `Range ${min} to ${max}` : '';
+            const marks = queryAll(slider, '[data-mark]').map(mark => normalizeWhitespace(mark.textContent)).filter(Boolean);
+            paragraph.textContent = [repeatsValue ? '' : values.join(' to '), range, ...marks].filter(Boolean).join(' · ');
+            slider.replaceWith(paragraph);
+        });
+
+        widgetElements('button[data-d-component="button"], button[data-d-component="pressable"]').forEach(button => {
+            // Image overlay controls have accessible names but no visible label.
+            if (!normalizeWhitespace(button.textContent)) return;
+            const wrapper = clone.ownerDocument.createElement('div');
+            wrapper.setAttribute('data-d-component', 'box');
+            if (button.matches('[aria-pressed="true"], [aria-checked="true"], [aria-selected="true"]')) {
+                wrapper.append('✓ ');
+            }
+            wrapper.append(...button.childNodes);
+            button.replaceWith(wrapper);
+        });
+
+        widgetElements('[data-d-component="text"] strong + strong').reverse().forEach(strong => {
+            if (strong.previousSibling !== strong.previousElementSibling) return;
+            strong.previousElementSibling.append(...strong.childNodes);
+            strong.remove();
+        });
+
+        widgetElements('[data-d-component="row"]').forEach(row => {
+            if (row.querySelector('img, canvas, video, audio, input, button, a[href], [role="slider"], [data-d-component="divider"]')) return;
+            if (Array.from(row.childNodes).some(node => node.nodeType === 3 && node.textContent.trim())) return;
+            const cells = Array.from(row.children).filter(child => normalizeWhitespace(child.textContent));
+            if (cells.length === 2 && cells.every(cell => cell.matches('p, label') ||
+                (cell.matches('[data-d-component="box"]') && cell.children.length === 1 && cell.firstElementChild.matches('p')))) {
+                const paragraph = clone.ownerDocument.createElement('p');
+                paragraph.append(...(cells[0].matches('[data-d-component="box"]') ? cells[0].firstElementChild : cells[0]).childNodes);
+                paragraph.append(' — ', ...cells[1].childNodes);
+                row.replaceWith(paragraph);
+            }
+        });
+    }
+
     function serializeMessageContent(element, format, options = {}) {
         const clone = element.cloneNode(true);
         const replacements = [];
 
         annotatePreWrapElements(element, clone);
         const mediaSources = annotateMediaSources(element, clone, options.imageBudget || createImageBudget(options));
+        let liveInputs;
+        if (clone.querySelector(INTERFACE_ROOT_SELECTOR) || matches(clone, INTERFACE_ROOT_SELECTOR)) {
+            const originalInputs = queryAll(element, INTERFACE_INPUT_SELECTOR);
+            liveInputs = new Map(queryAll(clone, INTERFACE_INPUT_SELECTOR)
+                .map((input, index) => [input, originalInputs[index]]));
+        }
+        if (liveInputs) {
+            queryAll(clone, '[hidden], [aria-hidden="true"]').forEach(element => {
+                if (element.closest(INTERFACE_ROOT_SELECTOR) || element.querySelector(INTERFACE_ROOT_SELECTOR)) element.remove();
+            });
+        }
         const citations = collectCitations(clone);
+        if (options.details) options.details.citations = citations;
         processSourceReferences(clone, format, replacements);
         // Cards implemented as buttons disappear with the rest of the UI if
         // they are not converted first (issue #32).
         processCards(clone, format, replacements);
+        if (liveInputs) prepareRenderedInterface(clone, liveInputs, format, replacements);
         removeUiElements(clone);
         if (options.stripMessageMetadata) {
             queryAll(clone, MESSAGE_TIMESTAMP_SELECTOR).forEach(element => element.remove());
@@ -1592,8 +1707,10 @@
         const key = messageKey(messageElement, provider, state.container);
         if (state.seen.has(key)) return true;
         const contentRoot = selectContentRoot(messageElement, provider);
+        const details = state.renderedInterfaces ? {} : null;
+        if (details && !matches(contentRoot, INTERFACE_ROOT_SELECTOR) && !contentRoot.querySelector(INTERFACE_ROOT_SELECTOR)) return false;
         const content = serializeMessageContent(contentRoot, format, {
-            stripMessageMetadata: true, imageBudget: state.imageBudget
+            stripMessageMetadata: true, imageBudget: state.imageBudget, details
         });
         // Empty mounted turns stay eligible for a later capture.
         if (!normalizeWhitespace(content)) return false;
@@ -1612,6 +1729,10 @@
             order: conversationOffset(messageElement, state.container, provider)
         };
         if (messageId) message.providerMessageId = messageId;
+        if (details) {
+            const [id] = providerIds(messageId);
+            state.renderedInterfaces.set(id, { message, citations: details.citations });
+        }
         if (timestamp) Object.assign(message, timestamp);
         state.messages.push(message);
         state.lines = (state.lines || 0) + String(content).split('\n').length;
@@ -2284,6 +2405,13 @@
             if (isDilEvidenceName(match[1])) return true;
         }
         return false;
+    }
+
+    function isPayloadInterfaceReply(message) {
+        if (message.author?.role !== 'assistant') return false;
+        if (dilFallbackMarkdown(message)) return true;
+        const source = payloadContentText(message.content);
+        return mayHoldDilSource(source) && parseDil(source).evidence;
     }
 
     // The entry point: a payload part in, readable Markdown out. A part with no
@@ -3535,6 +3663,12 @@
         let imagesRead = 0;
 
         for (const { entry, message, descriptors } of rendered) {
+            const snapshot = options.renderedInterfaces?.get(String(entry.message.id || entry.nodeId));
+            if (snapshot) {
+                const references = renderReferences(snapshot.citations, format);
+                message.content = references && snapshot.message.content.endsWith(references)
+                    ? snapshot.message.content.slice(0, -references.length) : snapshot.message.content;
+            }
             for (const descriptor of descriptors) {
                 const name = descriptor.name || (descriptor.kind === 'image' ? 'Image attachment' : 'File attachment');
 
@@ -3574,9 +3708,12 @@
             const recap = recaps.get(String(entry.message.id || entry.nodeId));
             if (options.includeReasoning !== false) prependReasoning(message, recap, format);
 
-            const citations = payloadCitations(payloadRenderableMessage(entry.message));
-            if (citations.length > 0) {
-                message.content = `${message.content}${renderReferences(citations, format)}`.trim();
+            const citations = new Map((snapshot?.citations || []).map(citation => [citation.href, citation]));
+            for (const citation of payloadCitations(payloadRenderableMessage(entry.message))) {
+                citations.set(citation.href, citation);
+            }
+            if (citations.size > 0) {
+                message.content = `${message.content}${renderReferences([...citations.values()], format)}`.trim();
             }
 
             if (message.senderType === 'assistant' && isInterruptedPayloadMessage(entry)) {
@@ -4006,7 +4143,21 @@
                     payloadOptions.metadataDeadline = Math.min(options.metadataDeadline ?? Infinity,
                         now(win) + (options.metadataMaxDuration ?? METADATA_MAX_DURATION));
                     emit({ phase: 'rendering', messages: 0, lines: 0, percent: 40 });
-                    const conversation = await renderConversationFromPayload(payload, doc, provider, payloadOptions);
+                    const entries = activePayloadMessages(payload);
+                    // Keep stored ordering and attachments while reading live
+                    // widget state from matching assistant messages.
+                    const entryIds = new Set(entries.filter(({ message }) => isPayloadInterfaceReply(message))
+                        .map(({ message, nodeId }) => String(message.id || nodeId)));
+                    // A widget can be outside the mounted range in a virtualized
+                    // transcript. Match any active turn before starting a sweep.
+                    const mountedMatchIds = options.scroll === false ? entryIds :
+                        new Set(entries.map(({ message, nodeId }) => String(message.id || nodeId)));
+                    if (entryIds.size && findMessages(doc, provider).some(element =>
+                        providerIds(providerMessageId(element, provider)).some(id => mountedMatchIds.has(id)))) {
+                        options = { ...payloadOptions, interfacePayload: payload, interfaceIds: entryIds };
+                    }
+                    const conversation = options.interfacePayload ? null :
+                        await renderConversationFromPayload(payload, doc, provider, payloadOptions);
                     if (conversation) {
                         const lines = conversation.messages.reduce(
                             (total, message) => total + String(message.content).split('\n').length, 0);
@@ -4030,7 +4181,7 @@
                 }
                 // Remember what we learned so the DOM path does not re-ask.
                 options = { ...options, chatGptPayload: payload || null, chatGptAuth: payloadOptions.chatGptAuth };
-                console.info('[Chat Exporter] Falling back to reading the page, which requires scrolling the whole conversation.');
+                if (!options.interfacePayload) console.info('[Chat Exporter] Falling back to reading the page, which requires scrolling the whole conversation.');
             } catch (error) {
                 // Any failure here is a reason to read the page instead, never a
                 // reason to fail the export.
@@ -4048,7 +4199,8 @@
 
         const emitProgress = event => emitSafely(options, event);
 
-        const state = { seen: new Set(), messages: [], container, lines: 0, imageBudget: options.imageBudget };
+        const state = { seen: new Set(), messages: [], container, lines: 0, imageBudget: options.imageBudget,
+            renderedInterfaces: options.interfacePayload ? new Map() : null };
         const seenKeys = new Set();
         // Turns that were on screen but had nothing to serialize yet. They are
         // the reason for the return pass below.
@@ -4062,6 +4214,10 @@
             messageSelector = messageSelector || resolveMessageSelector(doc, provider);
             let waiting = 0;
             findMessageCandidates(doc, messageSelector).forEach(messageElement => {
+                if (state.renderedInterfaces) {
+                    const ids = new Set(providerIds(providerMessageId(messageElement, provider)));
+                    if (ids.size !== 1 || !options.interfaceIds.has(ids.values().next().value)) return;
+                }
                 const key = messageKey(messageElement, provider, state.container);
                 if (seenKeys.has(key)) return;
                 // A virtualizer mounts the turn before it fills in the text, so
@@ -4077,6 +4233,8 @@
             });
             return waiting;
         };
+        const allInterfacesCaptured = () => state.renderedInterfaces !== null &&
+            state.renderedInterfaces.size === options.interfaceIds.size;
 
         // An export must not be able to hang the page: every phase runs against
         // one wall-clock budget, however slow the provider is.
@@ -4177,6 +4335,7 @@
             }
 
             capture();
+            if (allInterfacesCaptured()) return scroller;
 
             // Sweep down in overlapping steps, capturing whatever the
             // virtualizer renders at each stop. Progress is judged by messages
@@ -4209,6 +4368,7 @@
 
                 reportProgress(scroller);
                 emitProgress({ ...describe('sweep'), percent: sweepPercent(scroller) });
+                if (allInterfacesCaptured()) return scroller;
 
                 if (scroller.scrollTop > beforeTop || state.messages.length > beforeCount) {
                     stalls = 0;
@@ -4265,7 +4425,7 @@
 
             let stalls = 0;
             let guard = 0;
-            while (guard++ < maxScrollSteps && !outOfTime()) {
+            while (guard++ < maxScrollSteps && !outOfTime() && !allInterfacesCaptured()) {
                 await awaitVisible();
                 const current = reattach(scroller);
                 if (!current) break;
@@ -4285,6 +4445,7 @@
                 // batch of older history lands, rather than sitting at 99%
                 // while half the conversation is still to come.
                 emitProgress({ ...describe('sweep'), percent: sweepPercent(scroller, true) });
+                if (allInterfacesCaptured()) return scroller;
 
                 if (scroller.scrollTop < beforeTop || state.messages.length > beforeCount) {
                     stalls = 0;
@@ -4302,7 +4463,8 @@
             return scroller;
         };
 
-        if (container) {
+        if (state.renderedInterfaces) capture();
+        if (container && !allInterfacesCaptured()) {
             const originalTop = container.scrollTop;
             let scroller = container;
 
@@ -4334,6 +4496,28 @@
         await resolveDeferredMedia(state.messages, state.imageBudget, doc, format, (done, total) => emitProgress({
             ...describe('attachments'), percent: Math.round(100 * done / total), lastPreview: `Image ${done} of ${total}`
         }));
+        if (options.interfacePayload) {
+            try {
+                const conversation = await renderConversationFromPayload(options.interfacePayload, doc, provider, {
+                    ...options,
+                    metadataDeadline: Math.min(options.outerDeadline, now(win) + (options.metadataMaxDuration ?? METADATA_MAX_DURATION)),
+                    renderedInterfaces: state.renderedInterfaces
+                });
+                if (conversation) {
+                    if (!settled && state.renderedInterfaces.size) conversation.complete = false;
+                    const last = conversation.messages.at(-1);
+                    emitProgress({
+                        ...describe('done'), percent: 100, messages: conversation.messages.length, complete: conversation.complete,
+                        lastSender: last?.sender || '', lastPreview: normalizeWhitespace(last?.content).slice(0, 90)
+                    });
+                    return conversation;
+                }
+            } catch (error) {
+                console.warn('[Chat Exporter] Could not merge rendered interfaces with the stored conversation:', error);
+            }
+            return extractConversationFull({ ...options, sourceFromPayload: false,
+                metadataDeadline: options.outerDeadline, interfacePayload: null, interfaceIds: null });
+        }
         const conversation = buildConversation(doc, provider, options, sortByConversationOrder(state.messages, provider));
         emitProgress({ ...describe('metadata'), percent: 100 });
         try {
