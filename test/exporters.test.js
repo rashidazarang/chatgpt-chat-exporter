@@ -1874,6 +1874,70 @@ test('rendered widgets preserve mixed row text and omit non-text input values', 
     assert.doesNotMatch(markdown, /Band membership|Archive passphrase/);
 });
 
+test('Markdown captures mounted widgets when the stored reply contains only captions and no widget metadata', async t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const turn = document.querySelector('[data-message-author-role="assistant"]');
+    turn.dataset.messageId = 'd2';
+    const widgetIds = ['listening-figures', 'setlist-ratings', 'musical-roots', 'recording-scorecard'];
+    const captions = ['Bob Marley listening figures', 'Bob Marley setlist — listener ratings',
+        "The roots of Bob Marley's music", 'Marley recordings — listener scorecard'];
+    turn.replaceChildren(...widgetIds.map(id => document.importNode(widgetFixtures.getElementById(id).content, true)));
+    dom.window.fetch = chatGptBackendStub({ payload: dilPayload(captions.join('\n\n')) }).fetch;
+
+    const conversation = await engine.extractConversationFull({ document, scroll: false, awaitStreaming: false });
+    assert.equal(conversation.source, 'payload');
+    const live = conversation.messages[1].content.split('**Stored reply')[0];
+    assert.match(live, /\| Three Little Birds \| 25M\+ \|/);
+    assert.match(live, /\| Natural Mystic \| 9\/10 \|/);
+    assert.match(live, /Ska · Nyabinghi drumming/);
+    assert.match(live, /\| Bass line \| 9\/10 \|/);
+});
+
+test('a mounted widget survives when its stored assistant message is empty', async t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const turn = document.querySelector('[data-message-author-role="assistant"]');
+    turn.removeAttribute('data-message-id');
+    turn.setAttribute('data-chatgpt-search-message-ids', 'd2 d2 media-record');
+    turn.replaceChildren(document.importNode(widgetFixtures.getElementById('listening-figures').content, true));
+    dom.window.fetch = chatGptBackendStub({ payload: dilPayload('') }).fetch;
+
+    const conversation = await engine.extractConversationFull({ document, scroll: false, awaitStreaming: false });
+    assert.equal(conversation.expectedMessages, 2);
+    assert.equal(conversation.messages.length, 2);
+    assert.match(conversation.messages[1].content, /\| Three Little Birds \| 25M\+ \|/);
+});
+
+test('a widget snapshot only merges with an assistant record shown to the reader', async t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const turn = document.querySelector('[data-message-author-role="assistant"]');
+    turn.removeAttribute('data-message-id');
+    turn.setAttribute('data-chatgpt-search-message-ids', 'hidden tool answer');
+    turn.replaceChildren(document.importNode(widgetFixtures.getElementById('listening-figures').content, true));
+
+    const payload = payloadWithMessages(['prompt', 'hidden', 'tool', 'answer']);
+    const { message: hidden } = payload.mapping['node-hidden'];
+    const { message: tool } = payload.mapping['node-tool'];
+    const { message: answer } = payload.mapping['node-answer'];
+    hidden.metadata = { is_visually_hidden_from_conversation: true };
+    hidden.content.parts = ['Hidden Marley archive notes'];
+    tool.author.role = 'assistant';
+    tool.recipient = 'catalogue';
+    tool.content.parts = ['Internal Marley archive lookup'];
+    answer.content.parts = ['Bob Marley listening figures'];
+    dom.window.fetch = chatGptBackendStub({ payload }).fetch;
+
+    const { messages } = await engine.extractConversationFull({ document, scroll: false, awaitStreaming: false });
+    assert.equal(messages.length, 2);
+    assert.match(messages[1].content, /\| Three Little Birds \| 25M\+ \|/);
+    assert.doesNotMatch(messages[1].content, /Hidden Marley archive notes|Internal Marley archive lookup/);
+});
+
 test('a chart-like wrapper keeps the notes between its label and graphic', t => {
     const dom = payloadDom();
     t.after(() => dom.window.close());

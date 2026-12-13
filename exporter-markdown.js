@@ -1816,12 +1816,25 @@
             return { sender: index % 2 === 0 ? 'You' : provider.assistantName, reliable: false };
         }
 
-        function captureMessage(state, messageElement, provider, format) {
+        function renderedInterfaceMessageId(element, provider, assistantIds) {
+            const sender = identifySender(element, 1, provider);
+            if (sender.reliable && sender.sender === 'You') return '';
+            const ids = new Set(providerIds(providerMessageId(element, provider)).filter(id => assistantIds.has(id)));
+            return ids.size === 1 ? ids.values().next().value : '';
+        }
+
+        function hasRenderedInterface(scope) {
+            const hidden = '[hidden], [aria-hidden="true"]';
+            return [scope, ...queryAll(scope, INTERFACE_ROOT_SELECTOR)].some(node =>
+                matches(node, INTERFACE_ROOT_SELECTOR) && !node.closest(hidden));
+        }
+
+        function captureMessage(state, messageElement, provider, format, interfaceId) {
             const key = messageKey(messageElement, provider, state.container);
             if (state.seen.has(key)) return true;
             const contentRoot = selectContentRoot(messageElement, provider);
-            const details = state.renderedInterfaces ? {} : null;
-            if (details && !matches(contentRoot, INTERFACE_ROOT_SELECTOR) && !contentRoot.querySelector(INTERFACE_ROOT_SELECTOR)) return false;
+            const details = interfaceId ? {} : null;
+            if (details && !hasRenderedInterface(contentRoot)) return false;
             const content = serializeMessageContent(contentRoot, format, {
                 stripMessageMetadata: true, imageBudget: state.imageBudget, details
             });
@@ -1843,8 +1856,7 @@
             };
             if (messageId) message.providerMessageId = messageId;
             if (details) {
-                const [id] = providerIds(messageId);
-                state.renderedInterfaces.set(id, { message, ...details });
+                state.renderedInterfaces.set(interfaceId, { message, ...details });
             }
             if (timestamp) Object.assign(message, timestamp);
             state.messages.push(message);
@@ -2854,15 +2866,18 @@
         // is structural: one user turn may have many assistant records, but only
         // the last eligible assistant record before the next user turn is the
         // visible response.
-        function mainPayloadMessages(entries, media = false) {
+        function mainPayloadMessages(entries, media = false, renderedInterfaces = null) {
             const eligible = entries.filter(entry => isMainPayloadMessage(entry, media));
-            return eligible.filter((entry, index) => {
+            const selected = eligible.filter((entry, index) => {
                 // A completed report or an image is content, not a progress
                 // update, even when the assistant follows it with more text.
                 if (isAsyncPayloadResult(entry.message) || (media && isToolMediaMessage(entry.message))) return true;
                 if (payloadMessageRole(entry.message, media) !== 'assistant') return true;
                 return payloadMessageRole(eligible[index + 1]?.message, media) !== 'assistant';
             });
+            if (!renderedInterfaces?.size) return selected;
+            const main = new Set(selected);
+            return entries.filter(entry => main.has(entry) || renderedInterfaces.has(String(entry.message.id || entry.nodeId)));
         }
 
         // What a page sweep can match by id: the main messages, plus each visible
@@ -3791,7 +3806,7 @@
             // Rendering from the record is the only way to see what ChatGPT
             // stores as tool replies — generated images and charts — so here
             // they are content.
-            const mainEntries = mainPayloadMessages(entries, true);
+            const mainEntries = mainPayloadMessages(entries, true, options.renderedInterfaces);
             if (mainEntries.length === 0) return null;
 
             const recaps = payloadReasoningRecaps(entries, true);
@@ -3884,7 +3899,8 @@
 
             const conversation = buildConversation(doc, provider, options, messages);
             conversation.source = 'payload';
-            conversation.expectedMessages = mainEntries.filter(isRenderablePayloadEntry).length;
+            conversation.expectedMessages = mainEntries.filter(entry => isRenderablePayloadEntry(entry) ||
+                options.renderedInterfaces?.has(String(entry.message.id || entry.nodeId))).length;
             conversation.unreachedMessages = Math.max(0, conversation.expectedMessages - exportedEntries.size);
             conversation.unresolvedReports = entries.unresolvedReports || 0;
             conversation.missedMessages = 0;
@@ -4291,15 +4307,23 @@
                         const entries = activePayloadMessages(payload);
                         // Keep stored ordering and attachments while reading live
                         // widget state from matching assistant messages.
-                        const entryIds = new Set(entries.filter(({ message }) => isPayloadInterfaceReply(message))
+                        const assistants = entries.filter(entry =>
+                            entry.message.author?.role === 'assistant' && isMainPayloadMessage(entry));
+                        const interfaceIds = new Set(assistants.filter(({ message }) => isPayloadInterfaceReply(message))
                             .map(({ message, nodeId }) => String(message.id || nodeId)));
-                        // A widget can be outside the mounted range in a virtualized
-                        // transcript. Match any active turn before starting a sweep.
-                        const mountedMatchIds = options.scroll === false ? entryIds :
+                        const assistantIds = new Set(assistants.map(({ message, nodeId }) => String(message.id || nodeId)));
+                        const mounted = interfaceIds.size || doc.querySelector(INTERFACE_ROOT_SELECTOR) ? findMessages(doc, provider) : [];
+                        const mountedWidgets = mounted.map(element =>
+                            hasRenderedInterface(messageScope(element, provider))
+                                ? renderedInterfaceMessageId(element, provider, assistantIds) : '').filter(Boolean);
+                        // A stored marker can trigger a sweep even when its widget
+                        // is still off screen. Anchor the sweep to the active branch.
+                        const activeIds = options.scroll === false || !interfaceIds.size ? null :
                             new Set(entries.map(({ message, nodeId }) => String(message.id || nodeId)));
-                        if (entryIds.size && findMessages(doc, provider).some(element =>
-                            providerIds(providerMessageId(element, provider)).some(id => mountedMatchIds.has(id)))) {
-                            options = { ...payloadOptions, interfacePayload: payload, interfaceIds: entryIds };
+                        if (mountedWidgets.length || (activeIds && mounted.some(element =>
+                            providerIds(providerMessageId(element, provider)).some(id => activeIds.has(id))))) {
+                            options = { ...payloadOptions, interfacePayload: payload,
+                                interfaceIds: new Set([...interfaceIds, ...mountedWidgets]), assistantIds };
                         }
                         const conversation = options.interfacePayload ? null :
                             await renderConversationFromPayload(payload, doc, provider, payloadOptions);
@@ -4359,16 +4383,17 @@
                 messageSelector = messageSelector || resolveMessageSelector(doc, provider);
                 let waiting = 0;
                 findMessageCandidates(doc, messageSelector).forEach(messageElement => {
+                    let interfaceId;
                     if (state.renderedInterfaces) {
-                        const ids = new Set(providerIds(providerMessageId(messageElement, provider)));
-                        if (ids.size !== 1 || !options.interfaceIds.has(ids.values().next().value)) return;
+                        interfaceId = renderedInterfaceMessageId(messageElement, provider, options.assistantIds);
+                        if (!options.interfaceIds.has(interfaceId) || state.renderedInterfaces.has(interfaceId)) return;
                     }
                     const key = messageKey(messageElement, provider, state.container);
                     if (seenKeys.has(key)) return;
                     // A virtualizer mounts the turn before it fills in the text, so
                     // a message seen empty must stay eligible for a later pass —
                     // marking it seen here would drop it from the export for good.
-                    if (isValidMessage(messageElement, provider) && captureMessage(state, messageElement, provider, format)) {
+                    if (isValidMessage(messageElement, provider) && captureMessage(state, messageElement, provider, format, interfaceId)) {
                         seenKeys.add(key);
                         pendingKeys.delete(key);
                         return;

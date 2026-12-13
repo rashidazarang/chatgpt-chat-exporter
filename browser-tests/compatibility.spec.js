@@ -110,8 +110,11 @@ test('text-only Markdown still downloads a plain file', async ({ page }) => {
 for (const format of ['markdown', 'html', 'pdf']) {
     test(`rendered widgets in a real ${format} download`, async ({ page }) => {
         const templates = await fs.readFile(path.join(root, 'test/fixtures/chatgpt-rendered-widgets.html'), 'utf8');
+        const payload = format === 'markdown' ? conversation(2) : undefined;
+        if (payload) payload.mapping.n1.message.content.parts = ['Bob Marley listening figures'];
         const errors = await mount(page, {
-            turns: '<div data-message-author-role="assistant"></div>',
+            payload,
+            turns: '<div data-message-author-role="assistant" data-message-id="m1"></div>',
             extra: templates + '<style>[data-d-component="carousel"]{display:flex;width:80px;overflow:auto}' +
                 '[data-d-component="carousel-item"]{min-width:3200px}</style>'
         });
@@ -135,7 +138,7 @@ for (const format of ['markdown', 'html', 'pdf']) {
             });
             const unloaded = images.filter(image => !image.naturalWidth).length;
             await window.ChatExporterEngine.exportConversationFull({
-                format, scroll: false, awaitStreaming: false, chatGptMetadata: false, notify: false
+                format, scroll: false, awaitStreaming: false, chatGptMetadata: format === 'markdown', notify: false
             });
             return unloaded;
         }, format);
@@ -149,6 +152,7 @@ for (const format of ['markdown', 'html', 'pdf']) {
 
         if (format === 'markdown') {
             expect(text).toContain('| Three Little Birds | 25M+ |');
+            expect(text).toContain('**Stored reply (may include initial widget values)**');
             const files = readZip(await fs.readFile(await download.path()));
             const graphics = [...files].filter(([name]) => name.endsWith('.png')).map(([, bytes]) => bytes.readUInt32BE(16));
             expect(graphics).toEqual([30, 31, 32, 33]);
