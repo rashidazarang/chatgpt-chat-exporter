@@ -1816,7 +1816,13 @@ for (const [id, expected] of Object.entries(renderedWidgetCases)) {
         assert.equal(conversation.messages.length, 2);
         assert.doesNotMatch(markdown, /Stored widget fallback|Share image|Add to Favorites|(?:Previous|Next) carousel items|data-d-component/);
 
+        if (['listening-figures', 'recording-milestones', 'setlist-ratings', 'recording-scorecard'].includes(id)) {
+            const rows = [...markdown.matchAll(/^\| (.+?) \| (.+?) \|$/gm)];
+            assert.deepEqual(rows.slice(2).map(([, label, value]) => `${label} — ${value}`),
+                expected.filter(part => / — [\d~]/.test(part)));
+        }
         const markdownText = markdown.replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+            .replace(/^\| (.*?) \| (.*?) \|$/gm, '$1 — $2')
             .replace(/^[#]+ |^---$/gm, '').replace(/\*\*/g, '').replace(/\s+/g, ' ').trim();
         assertTextInOrder(markdownText, expected, 'Markdown');
 
@@ -1856,6 +1862,30 @@ test('rendered widgets preserve mixed row text and omit non-text input values', 
     const markdown = engine.extractConversation({ document, format: 'markdown' }).messages[1].content;
     assertTextInOrder(markdown, ['Selected recording', 'Exodus', '1977', '\n0'], 'Markdown');
     assert.doesNotMatch(markdown, /Band membership|Archive passphrase/);
+});
+
+test('a chart-like wrapper keeps the notes between its label and graphic', t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const turn = document.querySelector('[data-message-author-role="assistant"]');
+    turn.replaceChildren(document.importNode(widgetFixtures.getElementById('listening-figures').content, true));
+    const rows = turn.querySelectorAll('[data-d-component="row"]');
+    rows[1].after('These listening figures come from the Marley archive.');
+    const { content } = engine.extractConversation({ document }).messages[1];
+    assertTextInOrder(content, ['Three Little Birds', 'Could You Be Loved', 'These listening figures come from the Marley archive.',
+        'Waiting in Vain'], 'Markdown');
+});
+
+test('chart table cells preserve literal Markdown syntax', t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const turn = document.querySelector('[data-message-author-role="assistant"]');
+    turn.replaceChildren(document.importNode(widgetFixtures.getElementById('listening-figures').content, true));
+    turn.querySelector('[data-d-component="row"] p').textContent = 'Marley archive | *Live* [A]';
+    const { content } = engine.extractConversation({ document }).messages[1];
+    assert.ok(content.includes('| Marley archive \\| \\*Live\\* \\[A\\] | 25M+ |'), content);
 });
 
 test('rendered ChatGPT widget export: all four carousel graphics use available canvas output', t => {

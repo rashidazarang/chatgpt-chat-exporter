@@ -107,6 +107,71 @@ test('text-only Markdown still downloads a plain file', async ({ page }) => {
     expect(errors).toEqual([]);
 });
 
+for (const format of ['markdown', 'html', 'pdf']) {
+    test(`rendered widgets in a real ${format} download`, async ({ page }) => {
+        const templates = await fs.readFile(path.join(root, 'test/fixtures/chatgpt-rendered-widgets.html'), 'utf8');
+        const errors = await mount(page, {
+            turns: '<div data-message-author-role="assistant"></div>',
+            extra: templates + '<style>[data-d-component="carousel"]{display:flex;width:80px;overflow:auto}' +
+                '[data-d-component="carousel-item"]{min-width:3200px}</style>'
+        });
+        const downloading = page.waitForEvent('download');
+        const unloaded = await page.evaluate(async format => {
+            const turn = document.querySelector('[data-message-author-role="assistant"]');
+            for (const id of ['listening-calculator', 'listening-figures', 'career-slides', 'record-sleeves']) {
+                turn.append(document.getElementById(id).content.cloneNode(true));
+            }
+            turn.querySelector('input').value = '48000';
+            const images = [...turn.querySelectorAll('img[data-d-component="svg"]')];
+            images.forEach((image, index) => {
+                image.loading = 'lazy';
+                image.src = 'data:image/svg+xml,' + encodeURIComponent(
+                    `<svg xmlns="http://www.w3.org/2000/svg" width="${30 + index}" height="20">
+                     <title>Marley concert graphic ${index + 1}</title><rect width="100%" height="100%" fill="green"/></svg>`
+                );
+            });
+            turn.querySelectorAll('[data-d-image-frame] img').forEach(image => {
+                image.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+            });
+            const unloaded = images.filter(image => !image.naturalWidth).length;
+            await window.ChatExporterEngine.exportConversationFull({
+                format, scroll: false, awaitStreaming: false, chatGptMetadata: false, notify: false
+            });
+            return unloaded;
+        }, format);
+        expect(unloaded).toBeGreaterThan(0);
+        const download = await downloading;
+        const text = await downloadedText(download);
+        expect(text).toContain('48000');
+        expect(text).not.toContain('40000');
+        expect(text).not.toContain('data:image/svg');
+        expect(text).not.toContain('Next carousel items');
+
+        if (format === 'markdown') {
+            expect(text).toContain('| Three Little Birds | 25M+ |');
+            const files = readZip(await fs.readFile(await download.path()));
+            const graphics = [...files].filter(([name]) => name.endsWith('.png')).map(([, bytes]) => bytes.readUInt32BE(16));
+            expect(graphics).toEqual([30, 31, 32, 33]);
+        } else {
+            await page.route('**/export.html', route => route.fulfill({ contentType: 'text/html', body: text }));
+            await page.setViewportSize({ width: 920, height: 800 });
+            if (format === 'pdf') await page.emulateMedia({ media: 'print' });
+            await page.goto('https://chatgpt.com/export.html');
+            const graphics = page.getByRole('img', { name: /Marley concert graphic/ });
+            await expect(graphics).toHaveCount(4);
+            await expect.poll(() => graphics.evaluateAll(images => images.map(image => image.naturalWidth))).toEqual([30, 31, 32, 33]);
+            const sleeves = page.locator('.widget-grid').filter({ hasText: 'Catch a Fire' });
+            await expect(sleeves.locator('.widget-grid-item')).toHaveCount(9);
+            await expect.poll(() => sleeves.getByRole('img').evaluateAll(images =>
+                images.filter(image => image.naturalWidth === 1).length)).toBe(9);
+            await expect.poll(() => sleeves.evaluate(grid => getComputedStyle(grid).gridTemplateColumns.split(' ').length)).toBe(3);
+            await page.setViewportSize({ width: 300, height: 800 });
+            await expect.poll(() => sleeves.evaluate(grid => getComputedStyle(grid).gridTemplateColumns.split(' ').length)).toBe(1);
+        }
+        expect(errors).toEqual([]);
+    });
+}
+
 const runners = [
     ['chatgpt-markdown', 'exporter-markdown.js'], ['chatgpt-html', 'exporter-html.js'],
     ['chatgpt-pdf', 'exporter-pdf.js'], ['gemini-markdown', 'gemini-exporter-markdown.js']

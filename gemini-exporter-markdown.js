@@ -919,6 +919,8 @@
         // Stands in for media a page capture shows twice, such as a gallery's
         // selected image and its thumbnail.
         const DUPLICATE_MEDIA = Object.freeze({});
+        const WIDGET_SVG_PREFIX = /^data:image\/svg\+xml(?:;charset=utf-8)?,/i;
+        const MAX_WIDGET_SVG_LENGTH = 256_000;
 
         function mediaSource(element, budget) {
             const direct = directMediaSource(element);
@@ -927,9 +929,12 @@
             // before the uploads (verified live 2026-09-27). An export that can
             // wait reads the original bytes after the sweep instead; the blob
             // outlives the image being scrolled away.
-            if (budget.deferred && isPageBlob(direct, element)) {
+            const pendingSvg = matches(element, 'img[data-d-component="svg"]') &&
+                !element.naturalWidth && typeof element.decode === 'function' &&
+                direct.length <= MAX_WIDGET_SVG_LENGTH && WIDGET_SVG_PREFIX.test(direct);
+            if (budget.deferred && (pendingSvg || isPageBlob(direct, element))) {
                 const token = `${MARKER_PREFIX}MEDIA_${budget.deferred.size}__`;
-                budget.deferred.set(token, { url: direct, element });
+                budget.deferred.set(token, { url: direct, element, pendingSvg });
                 return token;
             }
             const maxBytes = Math.min(budget.perImage, budget.remaining);
@@ -970,8 +975,8 @@
         function svgImageLabel(element) {
             if (!matches(element, 'img[data-d-component="svg"]')) return '';
             const source = element.getAttribute('src') || '';
-            const prefix = /^data:image\/svg\+xml(?:;charset=utf-8)?,/i.exec(source);
-            if (!prefix || source.length > 256_000) return '';
+            const prefix = WIDGET_SVG_PREFIX.exec(source);
+            if (!prefix || source.length > MAX_WIDGET_SVG_LENGTH) return '';
             try {
                 const parser = new (getWindow(element.ownerDocument).DOMParser)();
                 const svg = parser.parseFromString(decodeURIComponent(source.slice(prefix[0].length)), 'image/svg+xml').documentElement;
@@ -1314,7 +1319,16 @@
             }
             if (matches(node, INTERFACE_ROOT_SELECTOR + ', [data-d-component="grid-item"], [data-d-component="carousel-item"], [data-d-component="row"]')) {
                 const content = serializeHtmlChildren(node, replacements).trim();
-                return content ? `<div>${content}</div>` : '';
+                if (!content) return '';
+                const component = node.getAttribute('data-d-component');
+                if (component === 'grid') {
+                    return `<div class="widget-grid" style="--widget-columns:${widgetGridColumns(node)}">${content}</div>`;
+                }
+                if (component === 'grid-item' && matches(node.parentElement, '[data-d-component="grid"]')) {
+                    const wide = node.style.getPropertyValue('--grid-item-column').trim() === `span ${widgetGridColumns(node.parentElement)}`;
+                    return `<div class="widget-grid-item${wide ? ' widget-grid-full' : ''}">${content}</div>`;
+                }
+                return `<div>${content}</div>`;
             }
 
             const content = serializeHtmlChildren(node, replacements);
@@ -1446,6 +1460,62 @@
 
         const INTERFACE_INPUT_SELECTOR = 'input[data-d-component="input"]';
 
+        function widgetGridColumns(grid) {
+            const columns = /^repeat\(\s*([1-6])\s*,\s*minmax\(\s*0(?:px)?\s*,\s*1fr\s*\)\s*\)$/.exec(grid.style.gridTemplateColumns);
+            return columns ? Number(columns[1]) : 2;
+        }
+
+        function widgetMetricCells(row) {
+            if (row.querySelector('img, canvas, video, audio, input, button, a[href], [role="slider"], [data-d-component="divider"]')) return [];
+            if (Array.from(row.childNodes).some(node => node.nodeType === 3 && node.textContent.trim())) return [];
+            return Array.from(row.children).filter(child => normalizeWhitespace(child.textContent))
+                .map(cell => cell.matches('[data-d-component="box"]') && cell.children.length === 1 &&
+                    cell.textContent.trim() === cell.firstElementChild.textContent.trim() ? cell.firstElementChild : cell);
+        }
+
+        function prepareWidgetChartTables(containers) {
+            for (const container of containers.reverse()) {
+                const groups = [];
+                let run = [];
+                for (const item of container.childNodes) {
+                    if (item.nodeType === 8 || (item.nodeType === 3 && !item.textContent.trim())) continue;
+                    const row = matches(item, '[data-d-component="row"]') ? item :
+                        matches(item, '[data-d-component="box"]') ? item.firstElementChild : null;
+                    const cells = matches(row, '[data-d-component="row"]') ? widgetMetricCells(row) : [];
+                    const hasBar = cells.length === 2 && cells.every(cell => matches(cell, 'p') && !cell.querySelector('br, code, math')) &&
+                        !item.querySelector('img, svg, canvas, video, audio, input, button, a[href], hr, [data-d-component="divider"]') &&
+                        (item === row || Array.from(item.childNodes).every(child => child === row || !normalizeWhitespace(child.textContent))) &&
+                        queryAll(item, 'div[style]').some(bar => !bar.children.length && !normalizeWhitespace(bar.textContent) &&
+                            !bar.closest('p') && /^\d+(?:\.\d+)?(?:%|px)$/.test(bar.style.width));
+                    if (hasBar) {
+                        if (!run.length) groups.push(run);
+                        run.push({ item, cells });
+                    } else {
+                        run = [];
+                    }
+                }
+                for (const group of groups.filter(rows => rows.length > 1)) {
+                    const table = container.ownerDocument.createElement('table');
+                    const header = table.createTHead().insertRow();
+                    for (const label of ['Label', 'Value']) {
+                        const cell = container.ownerDocument.createElement('th');
+                        cell.textContent = label;
+                        header.append(cell);
+                    }
+                    const body = table.createTBody();
+                    group[0].item.before(table);
+                    for (const { item, cells } of group) {
+                        const row = body.insertRow();
+                        for (const cell of cells) {
+                            row.insertCell().textContent = escapeMarkdownLinkText(sanitizeHtml(cell.textContent))
+                                .replace(/[\u0060*_]|~~/g, match => match.replace(/./g, '\\$&'));
+                        }
+                        item.remove();
+                    }
+                }
+            }
+        }
+
         function prepareRenderedInterface(clone, liveInputs, format, replacements) {
             const hiddenSelector = '[hidden], [aria-hidden="true"]';
             const widgetElements = selector => queryAll(clone, selector)
@@ -1501,14 +1571,16 @@
                 strong.remove();
             });
 
+            if (format === 'markdown') {
+                const containers = widgetElements(INTERFACE_ROOT_SELECTOR);
+                if (matches(clone, INTERFACE_ROOT_SELECTOR)) containers.unshift(clone);
+                prepareWidgetChartTables(containers);
+            }
             widgetElements('[data-d-component="row"]').forEach(row => {
-                if (row.querySelector('img, canvas, video, audio, input, button, a[href], [role="slider"], [data-d-component="divider"]')) return;
-                if (Array.from(row.childNodes).some(node => node.nodeType === 3 && node.textContent.trim())) return;
-                const cells = Array.from(row.children).filter(child => normalizeWhitespace(child.textContent));
-                if (cells.length === 2 && cells.every(cell => cell.matches('p, label') ||
-                    (cell.matches('[data-d-component="box"]') && cell.children.length === 1 && cell.firstElementChild.matches('p')))) {
+                const cells = widgetMetricCells(row);
+                if (cells.length === 2 && cells.every(cell => cell.matches('p, label'))) {
                     const paragraph = clone.ownerDocument.createElement('p');
-                    paragraph.append(...(cells[0].matches('[data-d-component="box"]') ? cells[0].firstElementChild : cells[0]).childNodes);
+                    paragraph.append(...cells[0].childNodes);
                     paragraph.append(' — ', ...cells[1].childNodes);
                     row.replaceWith(paragraph);
                 }
@@ -1558,7 +1630,8 @@
                 return (restoreReplacements(markdown, replacements) + renderReferences(citations, format)).trim();
             }
 
-            const html = serializeHtmlChildren(clone, replacements)
+            const html = (matches(clone, INTERFACE_ROOT_SELECTOR) ? serializeHtmlNode(clone, replacements) :
+                serializeHtmlChildren(clone, replacements))
                 .replace(/\n{3,}/g, '\n\n')
                 .trim();
             return restoreReplacements(html, replacements) + renderReferences(citations, format);
@@ -3433,9 +3506,28 @@
             return dataUrl ? { dataUrl, size: bytes.byteLength } : null;
         }
 
-        // Embeds the images a sweep deferred (see mediaSource): the blob's own
-        // bytes, then a canvas drawing, then a labelled placeholder. Only tokens
-        // that reached the export are read, so dropped media spends no budget.
+        async function rasterizePendingSvg(doc, url, budget, timeout) {
+            // A lazy carousel image may still be off screen after the sweep.
+            // A detached eager image decodes in image mode without mounting SVG.
+            const image = doc.createElement('img');
+            const win = getWindow(doc);
+            let timer;
+            try {
+                image.src = url;
+                await Promise.race([
+                    image.decode(),
+                    new Promise(resolve => { timer = win.setTimeout(resolve, timeout); })
+                ]);
+                return image.naturalWidth ? canvasDataUrl(image, budget) : '';
+            } catch (error) {
+                return '';
+            } finally {
+                win.clearTimeout(timer);
+            }
+        }
+
+        // Embed deferred media that appears in the export. Blob bytes are read
+        // directly and generated SVGs go through canvas.
         async function resolveDeferredMedia(messages, budget, doc, format, onImage) {
             const deferred = budget?.deferred;
             if (!deferred || deferred.size === 0) return;
@@ -3445,16 +3537,20 @@
             const tokens = Array.from(deferred.keys()).filter(token => messages.some(message => String(message.content).includes(token)));
             const resolved = new Map();
             for (const [index, token] of tokens.entries()) {
-                const { url, element } = deferred.get(token);
+                const { url, element, pendingSvg } = deferred.get(token);
                 const maxBytes = Math.min(budget.perImage, budget.remaining);
                 let dataUrl = '';
                 if (maxBytes > 0) {
                     const timeout = Math.min(METADATA_FETCH_TIMEOUT, until - now(win));
-                    const response = timeout > 0 ? await fetchWithTimeout(doc, url, { credentials: 'omit' }, timeout,
-                        response => readImageBody(response, maxBytes)) : null;
-                    const mimeType = imageMimeType(response?.headers?.get?.('content-type'));
-                    if (response?.ok && mimeType && response.body instanceof Uint8Array && response.body.byteLength > 0) {
-                        dataUrl = bytesToDataUrl(response.body, mimeType, doc);
+                    if (pendingSvg) {
+                        if (timeout > 0) dataUrl = await rasterizePendingSvg(doc, url, budget, timeout);
+                    } else {
+                        const response = timeout > 0 ? await fetchWithTimeout(doc, url, { credentials: 'omit' }, timeout,
+                            response => readImageBody(response, maxBytes)) : null;
+                        const mimeType = imageMimeType(response?.headers?.get?.('content-type'));
+                        if (response?.ok && mimeType && response.body instanceof Uint8Array && response.body.byteLength > 0) {
+                            dataUrl = bytesToDataUrl(response.body, mimeType, doc);
+                        }
                     }
                     if (!dataUrl) dataUrl = canvasDataUrl(element, budget);
                 }
@@ -4859,6 +4955,23 @@
             }
             .message.user {
                 background: #eaf4ff;
+            }
+            .widget-grid {
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(min(100%, max(10rem, (100% + .75rem) / var(--widget-columns) - .75rem)), 1fr));
+                gap: .75rem;
+                margin-block: .75rem;
+            }
+            .widget-grid-item {
+                min-width: 0;
+                overflow-wrap: anywhere;
+                border: 1px solid #e4e7ec;
+                border-radius: .5rem;
+                padding: .5rem;
+                break-inside: avoid;
+            }
+            .widget-grid-full {
+                grid-column: 1 / -1;
             }
             .sender {
                 font-weight: 700;
