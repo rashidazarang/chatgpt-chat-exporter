@@ -333,3 +333,66 @@ test('ordinary monetary notes do not become plan features and existing section l
     assert.equal((markdown.match(/Inputs/g) || []).length, 1);
     assert.equal((markdown.match(/Results/g) || []).length, 1);
 });
+
+test('scalar inputs retain ARIA names and multiple associated labels beside live values', t => {
+    const { message, serialize } = page(t, `<div data-d-component="card">
+        <input data-d-component="input" aria-label="Annual *visitors*" value="48000">
+        <span id="cost">Ticket cost</span><span id="unit">EUR</span>
+        <input data-d-component="input" aria-labelledby="cost missing unit" value="12">
+        <label for="seats">Available</label><label for="seats">seats</label>
+        <input data-d-component="input" id="seats" value="100"></div>`);
+    message.querySelector('#seats').value = '120';
+    const markdown = serialize();
+    assert.ok(markdown.includes('Annual \\*visitors\\* — 48000'), markdown);
+    assert.match(markdown, /Ticket cost EUR — 12/);
+    assert.match(markdown, /Available seats — 120/);
+    for (const format of ['html', 'pdf']) {
+        const output = serialize(format);
+        assert.match(output, /<p>Annual \*visitors\* — 48000<\/p>/);
+        assert.match(output, /<p>Ticket cost EUR — 12<\/p>/);
+        assert.match(output, /<p>Available seats — 120<\/p>/);
+    }
+});
+
+test('checkbox names keep resolved ARIA references when another reference is missing', t => {
+    const { serialize } = page(t, `<div data-d-component="card"><span id="notes">Read notes</span>
+        <button role="checkbox" aria-checked="true" aria-labelledby="missing notes"></button></div>`);
+    assert.match(serialize(), /- \[x\] Read notes/);
+    assert.match(serialize('html'), /<li>\[x\] Read notes<\/li>/);
+});
+
+for (const component of ['grid-item', 'carousel-item']) {
+    for (const heading of ['', '<h3>Example</h3>']) {
+        test(`${component} code retains trailing spaces and consecutive blank lines (${heading ? 'after heading' : 'first content'})`, t => {
+            const code = 'first  \n\n\n    indented\nlast';
+            const { serialize } = page(t, `<div data-d-component="box"><div data-d-component="${component}">
+                ${heading}<pre><code>${code}</code></pre><p>After code.</p></div></div>`);
+            const markdown = serialize();
+            assert.ok(markdown.includes('first  \n  \n  \n      indented\n  last'), JSON.stringify(markdown));
+            assert.match(markdown, /\n  ```\n\n  After code\./);
+        });
+    }
+}
+
+test('grouped choices preserve code whitespace inside their list items', t => {
+    const { serialize } = page(t, `<div data-d-component="card">
+        <button data-d-component="pressable"><h3>Example</h3><pre><code>first  \n\n\n    indented\nlast</code></pre></button>
+        <button data-d-component="pressable">Second</button></div>`);
+    const markdown = serialize();
+    assert.match(markdown, /\*\*Options\*\*/);
+    assert.ok(markdown.includes('first  \n  \n  \n      indented\n  last'), JSON.stringify(markdown));
+    assert.match(markdown, /- Second/);
+});
+
+test('chart header conversion preserves content outside the column headings', t => {
+    const bar = '<div data-d-component="box" style="width:50%;height:20px;background-color:rgb(50, 158, 134)"></div>';
+    const { serialize } = page(t, `<div data-d-component="card"><div data-d-component="row">Unaudited estimates.
+        <p role="columnheader">Year</p><p role="columnheader">Revenue</p></div>
+        <div data-d-component="row"><p>1977</p>${bar}<p>€120</p></div>
+        <div data-d-component="row"><p>1978</p>${bar}<p>€180</p></div></div>`);
+    for (const format of ['markdown', 'html', 'pdf']) {
+        const output = serialize(format);
+        assert.match(output, /Unaudited estimates\./);
+        assert.ok(output.indexOf('Unaudited estimates.') < output.indexOf('1977'), output);
+    }
+});

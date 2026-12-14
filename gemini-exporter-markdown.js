@@ -542,7 +542,9 @@
 
         function splitMarkdownFencedBlocks(value) {
             const source = String(value ?? '');
-            const pattern = /(?:^|\n)(`{3,})[^\n]*\n[\s\S]*?\n\1(?=\n|$)/g;
+            // Cards and choices can put fences inside list items. Protect their
+            // indentation too, so cleanup never edits the code they contain.
+            const pattern = /(?:^|\n)[ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+)*(`{3,})[^\n]*\n[\s\S]*?\n[ \t]*\1(?=\n|$)/g;
             const segments = [];
             let cursor = 0;
             let match;
@@ -1307,7 +1309,9 @@
                 // Nested structures are indented once per level here; the marker
                 // width keeps continuation lines aligned for ordered lists too.
                 const continuation = ' '.repeat(marker.length);
-                return content ? `${marker}${content.replace(/\n+/g, `\n${continuation}`)}\n` : '';
+                const indented = splitMarkdownFencedBlocks(content).map(segment =>
+                    segment.value.replace(segment.type === 'code' ? /\n/g : /\n+/g, `\n${continuation}`)).join('');
+                return content ? `${marker}${indented}\n` : '';
             }
 
             if (['strong', 'b'].includes(tag)) {
@@ -1572,7 +1576,7 @@
                     if (format === 'markdown' && group.length < 2) continue;
                     let headers = ['Label', 'Value'];
                     const previous = group[0].item.previousElementSibling;
-                    const headerCells = matches(previous, '[data-d-component="row"]') ? Array.from(previous.children) : [];
+                    const headerCells = matches(previous, '[data-d-component="row"]') ? widgetMetricCells(previous) : [];
                     if (headerCells.length === 2 && headerCells.every(cell => cell.matches('th, [role="columnheader"]') && normalizeWhitespace(cell.textContent))) {
                         headers = headerCells.map(cell => normalizeWhitespace(cell.textContent));
                         previous.remove();
@@ -1656,7 +1660,8 @@
             queryAll(clone, 'input, button, [role="checkbox"], [role="radio"]').forEach(control => {
                 if (control.closest('pre, code, code-block')) return;
                 const references = (control.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean);
-                const nodes = references.length && references.every(id => ids.has(id)) ? references.map(id => ids.get(id)) :
+                const referenced = [...new Set(references)].map(id => ids.get(id)).filter(Boolean);
+                const nodes = referenced.length ? referenced :
                     labels.get(control.id) || (control.closest('label') ? [control.closest('label')] : []);
                 const visible = nodes.filter(node => !node.closest('pre, code, code-block'));
                 result.set(control, { nodes: visible, scopes: visible.map(node => node.closest(INTERFACE_ROOT_SELECTOR)),
@@ -1869,13 +1874,16 @@
                 } else {
                     paragraph.textContent = liveInput.value;
                 }
-                const labels = controlLabels.get(input)?.nodes || [];
+                const association = controlLabels.get(input);
+                const labels = association?.nodes || [];
                 const label = labels.length === 1 && matches(labels[0], 'label') ? labels[0] : null;
                 const box = input.closest(INTERFACE_ROOT_SELECTOR);
                 const wrapping = label?.contains(input);
-                if (label && controlLabels.get(input).scopes[0] === box &&
-                    !label.querySelector('img, canvas, button, a[href]') &&
-                    (!label.querySelector('input') || (wrapping && label.querySelectorAll('input').length === 1)) && normalizeWhitespace(label.textContent)) {
+                const pairable = labels.length && labels.every(node =>
+                    !node.closest('pre, code, code-block') && !node.querySelector('img, canvas, button, a[href]') &&
+                    (!node.querySelector('input') || (node === label && wrapping && node.querySelectorAll('input').length === 1))) &&
+                    labels.some(node => normalizeWhitespace(node.textContent));
+                if (pairable) {
                     paragraph.prepend(widgetLabelContent(labels, clone.ownerDocument), ' — ');
                     widgetInlineLabel(paragraph);
                     if (wrapping) {
@@ -1883,7 +1891,11 @@
                         if (debugNodes?.has(input)) debugNodes.set(paragraph, debugNodes.get(input));
                         return;
                     }
-                    label.remove();
+                    // Standalone ARIA references may also be section headings or
+                    // prose. Copy their names without deleting that source content.
+                    if (label && association.scopes[0] === box) label.remove();
+                } else if (association?.name) {
+                    paragraph.prepend(widgetLiteralText(association.name, format, replacements), ' — ');
                 }
                 replaceOutputNode(input, paragraph, debugNodes);
             });

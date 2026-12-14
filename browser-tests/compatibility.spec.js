@@ -115,11 +115,15 @@ for (const format of ['markdown', 'html', 'pdf']) {
             <div data-d-component="grid"><div data-d-component="grid-item"><span data-d-component="caption">Revenue</span>
                 <h1 data-d-component="title"><strong>€</strong><strong>120.00</strong></h1></div></div></div>
             <div data-d-component="card"><h3>Choose an album</h3>
-                <button data-d-component="pressable"><p>Exodus</p></button>
+                <button data-d-component="pressable"><p>Exodus</p><pre><code>choice first  \n\n\n    indented\nlast</code></pre></button>
                 <button data-d-component="pressable" aria-pressed="true"><p>Kaya</p></button>
                 <button data-d-component="button">Next question</button></div>
             <div data-d-component="card"><input data-d-component="input" type="checkbox" id="task"><label for="task">Read the notes</label>
                 <label for="partial"><input type="checkbox" id="partial">Check details</label></div>
+            <div data-d-component="card"><input data-d-component="input" aria-label="Annual visitors" value="48000">
+                <span id="cost">Ticket cost</span><input data-d-component="input" aria-labelledby="missing cost" value="12"></div>
+            <div data-d-component="grid"><div data-d-component="grid-item"><h3>Example</h3>
+                <pre><code>first  \n\n\n    indented\nlast</code></pre></div></div>
             <div data-d-component="card"><button data-d-component="pressable">Before qualification</button>
                 Important qualification.<button data-d-component="pressable">After qualification</button></div></div>`;
         const errors = await mount(page, { turns, strict: true });
@@ -140,11 +144,17 @@ for (const format of ['markdown', 'html', 'pdf']) {
         expect(output.content).toContain('Action: Next question');
         expect(output.content).toContain('[x] Read the notes');
         expect(output.content).toContain('(partially checked) Check details');
+        expect(output.content).toContain('Annual visitors — 48000');
+        expect(output.content).toContain('Ticket cost — 12');
         expect(output.content.indexOf('Before qualification')).toBeLessThan(output.content.indexOf('Important qualification.'));
         expect(output.content.indexOf('Important qualification.')).toBeLessThan(output.content.indexOf('After qualification'));
         expect(output.content).not.toContain('****');
         expect(output.report).toContain('Calculator inputs and results');
-        if (format === 'markdown') expect(output.content).toContain('- ✓ Kaya');
+        if (format === 'markdown') {
+            expect(output.content).toContain('- ✓ Kaya');
+            expect(output.content).toContain('first  \n  \n  \n      indented\n  last');
+            expect(output.content).toContain('choice first  \n  \n  \n      indented\n  last');
+        }
         else expect(output.content).toContain('<li>');
         expect(errors).toEqual([]);
     });
