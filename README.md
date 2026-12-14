@@ -408,6 +408,12 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/EXPORTER_GUIDE.md](docs/EXPORTE
 - **Export actions don't appear** — confirm the userscript is enabled for `chatgpt.com`, reload the page, and open a conversation's **•••** or header **Share** menu. On accounts with no Share control (v0.8.1+), look for the floating **Export** button in the bottom-right corner instead; you can also force it on from the console with `ChatExporter.showLauncher()`, or export directly with `ChatExporter.markdown()` / `ChatExporter.pdf()`.
 - **Downloads blocked in the console** — some browsers require you to allow downloads/popups triggered from DevTools; the userscript method avoids this.
 
+### Widget debug mode
+
+When pasting a ChatGPT console exporter, set `DEBUG_WIDGETS` to `true` near the top. If the engine is already loaded, run `ChatExporterEngine.exportConversationFull({ provider: 'chatgpt', format: 'markdown', debugWidgets: true })`. Use `html` or `pdf` to inspect those formats.
+
+The debug dialog opens even when export succeeds. Download its redacted HTML fixture to compare each observed ChatGPT widget's DOM with the output produced during the export. The fixture includes the full exported turn for context when the exporter used stored content or a widget had no separate output. Media and text are redacted, and unknown component names appear as `unknown`.
+
 ---
 
 ## 🚀 Version History

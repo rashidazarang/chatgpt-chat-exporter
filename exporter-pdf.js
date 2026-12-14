@@ -7,6 +7,9 @@
     // Set to false to omit ChatGPT's per-answer reasoning/progress updates.
     const INCLUDE_REASONING = true;
 
+    // Set to true to compare captured ChatGPT widgets with their export output.
+    const DEBUG_WIDGETS = false;
+
     (function initChatExporterEngine(root, factory) {
         const engine = factory();
 
@@ -6589,6 +6592,7 @@
         provider: 'chatgpt',
         format: 'pdf',
         includeReasoning: INCLUDE_REASONING,
+        debugWidgets: DEBUG_WIDGETS,
         onProgress: progress.onProgress
     }).catch(error => {
         progress.destroy();

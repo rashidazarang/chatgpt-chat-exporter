@@ -21,7 +21,10 @@ function runner(provider, format) {
     'use strict';
 
     // Set to false to omit ChatGPT's per-answer reasoning/progress updates.
-    const INCLUDE_REASONING = true;
+    const INCLUDE_REASONING = true;${provider === 'chatgpt' ? `
+
+    // Set to true to compare captured ChatGPT widgets with their export output.
+    const DEBUG_WIDGETS = false;` : ''}
 
 ${indent(engineSource, 4)}
 
@@ -34,7 +37,7 @@ ${indent(progressOverlaySource, 4)}
     globalThis.ChatExporterEngine.exportConversationFull({
         provider: '${provider}',
         format: '${format}',
-        includeReasoning: INCLUDE_REASONING,
+        includeReasoning: INCLUDE_REASONING,${provider === 'chatgpt' ? '\n        debugWidgets: DEBUG_WIDGETS,' : ''}
         onProgress: progress.onProgress
     }).catch(error => {
         progress.destroy();
