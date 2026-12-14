@@ -237,6 +237,77 @@ function conversation(count) {
     return { current_node: `n${count - 1}`, mapping };
 }
 
+for (const format of ['markdown', 'html', 'pdf']) {
+    test(`${format}: widget debugging compares recognized and unknown widgets after a successful export`, async ({ page }) => {
+        const payload = conversation(4);
+        payload.mapping.n1.message.metadata.model_dil_v2 = { fallbackMarkdown: 'Stored Marley album notes' };
+        payload.mapping.n1.message.content.parts = ['<card gap={3}><title>Marley albums</title><Image src="https://private.example/art.png"/></card>'];
+        const turns = `<div data-message-author-role="user" data-message-id="m0"><p>Marley archive</p></div>
+            <div data-message-author-role="assistant" data-message-id="m1">
+                <div data-d-component="card"><p>Exodus listening room</p>
+                    <input data-d-component="input" type="number" value="1977">
+                    <div data-d-component="carousel"><div data-d-component="carousel-item"><p>Album sleeve</p></div></div>
+                </div>
+                <img data-d-component="svg" alt="Babylon sleeve" src="${png}">
+            </div>
+            <div data-message-author-role="user" data-message-id="m2"><p>Another entry</p></div>
+            <div data-message-author-role="assistant" data-message-id="m3">
+                <div data-d-component="private-marley-layout"><p>Uprising archive</p></div>
+            </div>`;
+        const errors = await mount(page, { turns, payload, strict: true });
+        const result = await page.evaluate(async format => {
+            const options = { format, scroll: false, awaitStreaming: false, download: false };
+            const ordinary = await window.ChatExporterEngine.exportConversationFull({ ...options, notify: false });
+            const debug = await window.ChatExporterEngine.exportConversationFull({ ...options, debugWidgets: true });
+            return {
+                complete: debug.conversation.complete,
+                sameExport: ordinary.content === debug.content,
+                hasOrdinaryReport: Boolean(ordinary.widgetDebug),
+                debugReport: debug.widgetDebug.report
+            };
+        }, format);
+        expect(result.complete).toBe(true);
+        expect(result.sameExport).toBe(true);
+        expect(result.hasOrdinaryReport).toBe(false);
+        expect(result.debugReport).toContain('Widgets observed: 3 in 2 turn(s)');
+        expect(result.debugReport).toMatch(/exported message 2/i);
+        expect(result.debugReport).toContain('Input value as text');
+        expect(result.debugReport).toContain(format === 'markdown'
+            ? 'Widget 1 (unknown) · No separate widget output recorded'
+            : 'Widget 1 (unknown) · Content exported');
+        if (format !== 'markdown') expect(result.debugReport).toContain('Carousel slides as cards');
+
+        const dialog = page.getByRole('dialog', { name: 'Widget diagnostic report' });
+        await expect(dialog.getByRole('heading', { name: 'Widget debug report' })).toBeVisible();
+        await expect(dialog.getByRole('textbox')).toHaveValue(result.debugReport);
+        const saving = page.waitForEvent('download');
+        await dialog.getByRole('button', { name: 'Download redacted HTML fixture' }).click();
+        const download = await saving;
+        expect(download.suggestedFilename()).toBe('chat-exporter-widget-debug.html');
+        const fixture = await downloadedText(download);
+        expect(fixture).toContain('ChatGPT widget DOM');
+        expect(fixture).toContain('Full exported turn');
+        const outputs = [...fixture.matchAll(/<h4>Widget output<\/h4><pre>(.*?)<\/pre>/gs)].map(match => match[1]);
+        expect(outputs).toHaveLength(3);
+        expect(outputs[0]).toContain('0000');
+        expect(outputs[1]).not.toContain('0000');
+        expect(fixture).not.toContain('Generic preview');
+        expect(fixture).toContain('data-d-component=&quot;unknown&quot;');
+        if (format === 'markdown') {
+            expect(fixture).toContain('Stored widget source for this turn');
+            expect(outputs[1]).toMatch(/^!\[/);
+            expect(outputs[2]).toContain('No separate widget output recorded');
+            expect(fixture).toContain('<summary>Full exported turn</summary><pre>xxxxxxxxx xxxx 0');
+        } else {
+            expect(outputs[0]).toContain('&lt;div class=&quot;widget-grid&quot; style=&quot;--widget-columns:2&quot;&gt;');
+            expect(outputs[1]).toBe('&lt;img class=&quot;exported-media&quot;&gt;');
+            expect(outputs[2]).toContain('&lt;p&gt;xxxxxxxx xxxxxxx&lt;/p&gt;');
+        }
+        expect(fixture).not.toMatch(/Marley|Exodus|Uprising|Babylon|private\.example|1977|private-marley-layout/);
+        expect(errors).toEqual([]);
+    });
+}
+
 test('1,243-message payload preserves every turn, order and timestamps without scrolling', async ({ page }) => {
     await mount(page, { payload: conversation(1243) });
     const result = await page.evaluate(async () => {
