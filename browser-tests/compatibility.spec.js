@@ -118,11 +118,15 @@ for (const format of ['markdown', 'html', 'pdf']) {
                 <button data-d-component="pressable"><p>Exodus</p></button>
                 <button data-d-component="pressable" aria-pressed="true"><p>Kaya</p></button>
                 <button data-d-component="button">Next question</button></div>
-            <div data-d-component="card"><input data-d-component="input" type="checkbox" id="task"><label for="task">Read the notes</label></div></div>`;
+            <div data-d-component="card"><input data-d-component="input" type="checkbox" id="task"><label for="task">Read the notes</label>
+                <label for="partial"><input type="checkbox" id="partial">Check details</label></div>
+            <div data-d-component="card"><button data-d-component="pressable">Before qualification</button>
+                Important qualification.<button data-d-component="pressable">After qualification</button></div></div>`;
         const errors = await mount(page, { turns, strict: true });
         const output = await page.evaluate(async format => {
             document.querySelector('input[type="number"]').value = '240';
             document.querySelector('input[type="checkbox"]').checked = true;
+            document.getElementById('partial').indeterminate = true;
             const result = await window.ChatExporterEngine.exportConversationFull({ format, scroll: false,
                 awaitStreaming: false, chatGptMetadata: false, notify: false, download: false, debugWidgets: true });
             return { content: result.conversation.messages[0].content, report: result.widgetDebug.report };
@@ -135,6 +139,9 @@ for (const format of ['markdown', 'html', 'pdf']) {
         expect(output.content.replace(/<[^>]*>/g, '')).toContain('✓ Kaya');
         expect(output.content).toContain('Action: Next question');
         expect(output.content).toContain('[x] Read the notes');
+        expect(output.content).toContain('(partially checked) Check details');
+        expect(output.content.indexOf('Before qualification')).toBeLessThan(output.content.indexOf('Important qualification.'));
+        expect(output.content.indexOf('Important qualification.')).toBeLessThan(output.content.indexOf('After qualification'));
         expect(output.content).not.toContain('****');
         expect(output.report).toContain('Calculator inputs and results');
         if (format === 'markdown') expect(output.content).toContain('- ✓ Kaya');

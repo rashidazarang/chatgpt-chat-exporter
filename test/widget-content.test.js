@@ -151,7 +151,8 @@ test('checklists preserve live checked, unchecked, mixed, and unknown states wit
     assert.match(markdown, /- \[ \] Second task/);
     assert.match(markdown, /- \(partially checked\) Third task/);
     assert.match(markdown, /- Unknown task/);
-    assert.match(markdown, /Completed: 1\/4/);
+    assert.match(markdown, /1\/4/);
+    assert.doesNotMatch(markdown, /Completed:/, 'a bare ratio does not identify a completion count');
     assert.match(serialize('html'), /<li>\[x\] First task<\/li>/);
 });
 
@@ -218,4 +219,117 @@ test('widget debug retains redacted accessibility evidence and matches ordinary 
     t.after(() => reproduction.window.close());
     const graphic = reproduction.window.document.querySelector('img');
     assert.match(decodeURIComponent(graphic.src), /<desc>xxxxxxx xxxxxxxx • 0000<\/desc>/);
+});
+
+for (const explicit of [false, true]) {
+    test(`wrapping checkbox labels retain live partial state (${explicit ? 'explicit' : 'implicit'} association)`, t => {
+        const { message, serialize } = page(t, `<div data-d-component="card"><label ${explicit ? 'for="wrapped"' : ''}>
+            <input id="wrapped" type="checkbox">Read <strong>the notes</strong></label></div>`);
+        message.querySelector('input').indeterminate = true;
+        assert.match(serialize(), /- \(partially checked\) Read \*\*the notes\*\*/);
+        const html = serialize('html');
+        assert.match(html, /<li>\(partially checked\)\s*Read <strong>the notes<\/strong><\/li>/);
+        assert.equal(message.querySelector('input').indeterminate, true);
+    });
+}
+
+test('checkbox accessible names and shared scalar labels retain all associations', t => {
+    const { serialize } = page(t, `<div data-d-component="card">
+        <button role="checkbox" aria-checked="true" aria-label="Read sleeve notes"></button>
+        <span id="radio-name">Exodus</span><button role="radio" aria-checked="true" aria-labelledby="radio-name"></button>
+        <label id="shared">Visitors</label><input data-d-component="input" aria-labelledby="shared" value="10">
+        <input data-d-component="input" aria-labelledby="shared" value="20"></div>`);
+    const markdown = serialize();
+    assert.match(markdown, /- \[x\] Read sleeve notes/);
+    assert.match(markdown, /- \(selected\) Exodus/);
+    assert.match(markdown, /Visitors — 10/);
+    assert.match(markdown, /Visitors — 20/);
+});
+
+test('scalar wrapping labels keep their text beside the live input', t => {
+    const { message, serialize } = page(t, `<div data-d-component="card"><label for="seats">Seats
+        <input data-d-component="input" id="seats" type="number" value="10"></label></div>`);
+    message.querySelector('input').value = '42';
+    assert.match(serialize(), /Seats — 42/);
+    assert.match(serialize('html'), /<p>Seats\s* — 42<\/p>/);
+});
+
+test('choice grouping never moves options ahead of intervening prose', t => {
+    const { serialize } = page(t, `<div data-d-component="card"><button data-d-component="pressable">First option</button>
+        Important qualification.<button data-d-component="pressable">Second option</button></div>`);
+    for (const format of ['markdown', 'html']) {
+        const output = serialize(format);
+        assert.ok(output.indexOf('First option') < output.indexOf('Important qualification.'));
+        assert.ok(output.indexOf('Important qualification.') < output.indexOf('Second option'), output);
+    }
+});
+
+test('widget enrichment does not edit content inside code examples', t => {
+    const { serialize } = page(t, `<div data-d-component="card"><pre><code><span data-d-component="icon" aria-label="Included"></span>return 1;</code></pre></div>`);
+    assert.match(serialize(), /```\nreturn 1;\n```/);
+    assert.doesNotMatch(serialize(), /Included/);
+});
+
+test('numeric section titles retain headings and SVG captions stay within their own card', t => {
+    const empty = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg"/>');
+    const { serialize } = page(t, `<div data-d-component="box"><div data-d-component="grid">
+        <div data-d-component="grid-item"><h2>2026 goals</h2><h3>First card</h3></div>
+        <div data-d-component="grid-item"><img data-d-component="svg" src="${empty}"></div></div>
+        <div data-d-component="card"><h2>Tour route</h2><div data-d-component="box"><img data-d-component="svg" src="${empty}"></div></div></div>`);
+    const markdown = serialize();
+    assert.match(markdown, /## 2026 goals/);
+    assert.doesNotMatch(markdown, /\[Image: (?:First card|2026 goals)\]/);
+    assert.match(markdown, /\[Image: Tour route\]/);
+});
+
+test('source badges preserve accessible icon meaning and space counts without removing media', t => {
+    const { serialize } = page(t, `<div data-d-component="box"><span data-d-inline role="button">
+        <img style="width:12px;height:12px" aria-label="Verified" src="https://example.com/verified.png">
+        <span data-d-component="text" data-d-inline>example.com</span><span data-d-component="text" data-d-inline>+2</span></span></div>`);
+    const markdown = serialize();
+    assert.match(markdown, /!\[Verified\]/);
+    assert.match(markdown, /example\.com \+2/);
+});
+
+test('unsupported fields do not imply calculator inputs and debug fixtures omit sensitive values', t => {
+    const { message, dom, serialize } = page(t, `<div data-d-component="card"><input data-d-component="input" type="password" value="secret-password">
+        <input data-d-component="input" type="hidden" value="secret-token">
+        <label><input type="checkbox">Read notes</label>
+        <div data-d-component="grid"><div data-d-component="grid-item"><h1>2026</h1></div></div></div>`);
+    message.querySelector('input[type="checkbox"]').indeterminate = true;
+    const markdown = serialize();
+    assert.doesNotMatch(markdown, /Inputs|Results|secret/);
+    assert.match(markdown, /# 2026/);
+    const result = engine.exportConversation({ document: dom.window.document, format: 'markdown', debugWidgets: true, notify: false, download: false });
+    const fixture = new JSDOM(result.widgetDebug.fixture);
+    t.after(() => fixture.window.close());
+    const markup = fixture.window.document.querySelector('article pre').textContent;
+    const captured = new JSDOM(markup);
+    t.after(() => captured.window.close());
+    assert.equal(captured.window.document.querySelector('input[type="password"]').hasAttribute('value'), false);
+    assert.equal(captured.window.document.querySelector('input[type="hidden"]').hasAttribute('value'), false);
+    assert.equal(captured.window.document.querySelector('input[type="checkbox"]').getAttribute('aria-checked'), 'mixed');
+    assert.match(engine.internals.serializeMessageContent(captured.window.document.body, 'markdown'), /partially checked/);
+});
+
+test('accessible attribute text stays literal in Markdown exports', t => {
+    const { serialize } = page(t, `<div data-d-component="card"><span data-d-component="icon" aria-label="*Included*"></span>
+        <button role="checkbox" aria-checked="true" aria-label="Read [notes](javascript:bad)"></button>
+        ${slider('12', 'aria-valuetext="*Twelve*"')}</div>`);
+    const markdown = serialize();
+    assert.ok(markdown.includes('\\*Included\\*'), markdown);
+    assert.ok(markdown.includes('[x] Read \\[notes\\]\\(javascript:bad\\)'), markdown);
+    assert.ok(markdown.includes('\\*Twelve\\* · Range 0 to 30'), markdown);
+    assert.match(serialize('html'), /Read \[notes\]\(javascript:bad\)/);
+});
+
+test('ordinary monetary notes do not become plan features and existing section labels are not duplicated', t => {
+    const { serialize } = page(t, `<div data-d-component="grid"><div data-d-component="grid-item"><div data-d-component="card">
+        <p>Recorded revenue: €120</p><div data-d-component="divider"></div><p>First accounting note.</p><p>Second accounting note.</p></div></div></div>
+        <div data-d-component="card"><h3>Inputs</h3><div data-d-component="box"><input data-d-component="input" value="120"></div>
+        <h3>Results</h3><div data-d-component="grid"><div data-d-component="grid-item"><span data-d-component="caption">Total</span><h1>120</h1></div></div></div>`);
+    const markdown = serialize();
+    assert.doesNotMatch(markdown, /Features/);
+    assert.equal((markdown.match(/Inputs/g) || []).length, 1);
+    assert.equal((markdown.match(/Results/g) || []).length, 1);
 });

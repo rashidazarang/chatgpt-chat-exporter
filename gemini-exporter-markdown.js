@@ -989,6 +989,21 @@
             }
         }
 
+        function widgetGraphicContext(element) {
+            // Walk out through transparent boxes, but never borrow a neighboring
+            // card's title from a grid or carousel.
+            for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+                if (matches(parent, INTERFACE_ROOT_SELECTOR + ', [data-d-component="grid-item"], [data-d-component="carousel-item"]')) {
+                    const labels = Array.from(parent.children).filter(child => matches(child,
+                        'h1, h2, h3, h4, h5, h6, [data-d-component="caption"]'));
+                    const label = labels.filter(child => child.compareDocumentPosition(element) & 4).at(-1) || labels[0];
+                    if (label && normalizeWhitespace(label.textContent)) return normalizeWhitespace(label.textContent);
+                    if (matches(parent, '[data-d-component="card"], [data-d-component="grid-item"], [data-d-component="carousel-item"]')) break;
+                }
+            }
+            return '';
+        }
+
         function processMedia(clone, format, replacements, mediaSources, debugNodes) {
             queryAll(clone, 'img, canvas, video, audio').forEach(element => {
                 if (mediaSources.get(element) === DUPLICATE_MEDIA) {
@@ -998,8 +1013,7 @@
                 const tag = element.tagName.toLowerCase();
                 const graphicText = svgImageLabel(element);
                 const graphic = matches(element, 'img[data-d-component="svg"]');
-                const contextLabel = graphic ? normalizeWhitespace(element.closest(INTERFACE_ROOT_SELECTOR)
-                    ?.querySelector('h1, h2, h3, h4, h5, h6, [data-d-component="caption"]')?.textContent || '') : '';
+                const contextLabel = graphic ? widgetGraphicContext(element) : '';
                 const alt = normalizeWhitespace(element.getAttribute('alt') || element.getAttribute('aria-label') || element.getAttribute('title') || graphicText || contextLabel);
                 const label = tag === 'img' && alt ? `[Image: ${format === 'markdown' ? escapeMarkdownLinkText(sanitizeHtml(alt)) : alt}]` :
                     tag === 'img' ? '[Image]' :
@@ -1623,12 +1637,60 @@
             (block || container).prepend(text);
         }
 
-        function prepareWidgetMeaning(clone, widgetElements, widgetRules, debugNodes) {
+        function widgetLiteralText(text, format, replacements) {
+            if (format !== 'markdown') return text;
+            const literal = text.replace(/[\\`*_{}\[\]()<>#!|~&]/g, '\\$&')
+                .replace(/^([+-])(?=\s)/, '\\$1').replace(/^(\d+)\.(?=\s)/, '$1\\.');
+            return addReplacement(replacements, literal);
+        }
+
+        function widgetControlLabels(clone) {
+            const elements = [clone, ...queryAll(clone, '[id]')];
+            const ids = new Map(elements.filter(node => node.id).map(node => [node.id, node]));
+            const labels = new Map();
+            queryAll(clone, 'label[for]').forEach(label => {
+                if (!labels.has(label.htmlFor)) labels.set(label.htmlFor, []);
+                labels.get(label.htmlFor).push(label);
+            });
+            const result = new Map();
+            queryAll(clone, 'input, button, [role="checkbox"], [role="radio"]').forEach(control => {
+                if (control.closest('pre, code, code-block')) return;
+                const references = (control.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean);
+                const nodes = references.length && references.every(id => ids.has(id)) ? references.map(id => ids.get(id)) :
+                    labels.get(control.id) || (control.closest('label') ? [control.closest('label')] : []);
+                const visible = nodes.filter(node => !node.closest('pre, code, code-block'));
+                result.set(control, { nodes: visible, scopes: visible.map(node => node.closest(INTERFACE_ROOT_SELECTOR)),
+                    name: normalizeWhitespace(control.getAttribute('aria-label') || '') });
+            });
+            return result;
+        }
+
+        function widgetLabelContent(nodes, doc) {
+            const fragment = doc.createDocumentFragment();
+            nodes.forEach((node, index) => {
+                if (index) fragment.append(' ');
+                const copy = node.cloneNode(true);
+                queryAll(copy, 'input, button, [role="checkbox"], [role="radio"]').forEach(control => control.remove());
+                fragment.append(...copy.childNodes);
+            });
+            while (fragment.firstChild?.nodeType === 3 && !fragment.firstChild.textContent.trim()) fragment.firstChild.remove();
+            while (fragment.lastChild?.nodeType === 3 && !fragment.lastChild.textContent.trim()) fragment.lastChild.remove();
+            if (fragment.firstChild?.nodeType === 3) fragment.firstChild.nodeValue = fragment.firstChild.nodeValue.trimStart();
+            if (fragment.lastChild?.nodeType === 3) fragment.lastChild.nodeValue = fragment.lastChild.nodeValue.trimEnd();
+            return fragment;
+        }
+
+        function prepareWidgetMeaning(clone, widgetElements, options) {
+            const { format, replacements, widgetRules, debugNodes, controlLabels, liveInputs } = options;
             widgetElements('[data-d-component="card"]').forEach(card => {
                 if (!card.closest('[data-d-component="grid-item"]')) return;
                 const children = Array.from(card.children);
                 const divider = children.find(child => child.matches('[data-d-component="divider"]'));
-                if (!divider || !children.slice(0, children.indexOf(divider)).some(child => /\p{Sc}\s*\d/u.test(child.textContent))) return;
+                if (!divider) return;
+                const introduction = children.slice(0, children.indexOf(divider));
+                const price = introduction.findIndex(child => /^h[1-6]$/.test(child.localName) &&
+                    /^\p{Sc}\s*[+-]?\d[\d,.]*(?:\s*\/\s*\w+)?$/u.test(normalizeWhitespace(child.textContent)));
+                if (price < 1 || !introduction.slice(0, price).some(child => normalizeWhitespace(child.textContent))) return;
                 const features = children.slice(children.indexOf(divider) + 1);
                 if (features.length < 2 || !features.every(child => child.matches('p'))) return;
                 const list = clone.ownerDocument.createElement('ul');
@@ -1649,69 +1711,75 @@
                 const symbol = /^(?:check|check-circle|checkmark)$/.test(name) ? '✓' : /^(?:x|x-circle|cross)$/.test(name) ? '✗' : '';
                 if (!label && !symbol) return;
                 const span = clone.ownerDocument.createElement('span');
-                span.textContent = `${label || symbol} `;
+                span.textContent = widgetLiteralText(`${label || symbol} `, format, replacements);
                 replaceOutputNode(icon, span, debugNodes);
                 widgetRules?.(span.parentElement, 'Accessible icon meaning as text');
             });
 
             // Inline source badges use a tiny favicon as decoration beside text.
             queryAll(clone, 'span[data-d-inline][role="button"]').forEach(badge => {
-                if (badge.closest('pre, code') || !normalizeWhitespace(badge.textContent)) return;
+                if (badge.closest('pre, code, code-block') || !normalizeWhitespace(badge.textContent)) return;
                 let changed = false;
                 queryAll(badge, 'img').forEach(image => {
                     const frame = image.parentElement;
                     const width = image.style.width || frame?.style.width;
                     const height = image.style.height || frame?.style.height;
                     if (!/^\d+(?:\.\d+)?px$/.test(width) || !/^\d+(?:\.\d+)?px$/.test(height) ||
-                        parseFloat(width) > 24 || parseFloat(height) > 24 || normalizeWhitespace(image.alt)) return;
+                        parseFloat(width) > 24 || parseFloat(height) > 24 ||
+                        [image, frame].some(node => ['alt', 'aria-label', 'title'].some(key => normalizeWhitespace(node?.getAttribute(key))))) return;
                     image.remove();
                     changed = true;
                 });
-                if (!changed) return;
                 const texts = queryAll(badge, '[data-d-component="text"][data-d-inline]');
                 texts.forEach((text, index) => {
                     if (index && /^\+\d+$/.test(text.textContent.trim())) text.prepend(' ');
                 });
-                widgetRules?.(badge, 'Source badge as text');
+                if (changed) widgetRules?.(badge, 'Source badge as text');
             });
 
             // A linked label supplies the content of an otherwise empty control.
             const controls = widgetElements('input[type="checkbox"], input[type="radio"], [role="checkbox"], [role="radio"], button[id]');
-            const checklists = new Map();
-            controls.forEach(control => {
-                if (control.matches('[role="radio"], input[type="radio"]')) return;
-                const label = control.id ? queryAll(clone, 'label[for]').find(item => item.htmlFor === control.id) : null;
-                if (!control.matches('[role="checkbox"], input[type="checkbox"]') && (!label || normalizeWhitespace(control.textContent))) return;
-                const card = control.closest('[data-d-component="card"]');
-                if (card) checklists.set(card, (checklists.get(card) || 0) + 1);
-            });
-            for (const [card, count] of checklists) {
-                queryAll(card, '[data-d-component="caption"]').forEach(caption => {
-                    const progress = /^(\d+)\s*\/\s*(\d+)$/.exec(caption.textContent.trim());
-                    if (progress && Number(progress[2]) === count && Number(progress[1]) <= count) caption.prepend('Completed: ');
-                });
-            }
             controls.forEach(control => {
                 if (!clone.contains(control)) return;
-                const label = control.id ? queryAll(clone, 'label[for]').find(item => item.htmlFor === control.id) : null;
+                const association = controlLabels.get(control) || { nodes: [], name: '' };
+                const label = association.nodes.length === 1 && matches(association.nodes[0], 'label') ? association.nodes[0] : null;
                 const isCheck = control.matches('[role="checkbox"], [role="radio"], input[type="checkbox"], input[type="radio"]');
                 if (!isCheck && (!label || normalizeWhitespace(control.textContent))) return;
-                const text = label || (normalizeWhitespace(control.textContent) ? control : null);
-                if (!text || control.querySelector('img, canvas')) return;
+                if (control.querySelector('img, canvas') || association.nodes.some(node => node.querySelector('img, canvas'))) return;
+                // Replacing a shared enclosing label would also remove its other
+                // controls. Preserve that structure rather than dropping fields.
+                if (label?.contains(control) && queryAll(label, 'input, button, [role="checkbox"], [role="radio"]').length > 1) return;
+                const content = widgetLabelContent(association.nodes, clone.ownerDocument);
+                const labelText = normalizeWhitespace(content.textContent) || association.name;
+                if (!normalizeWhitespace(content.textContent) && association.name) content.append(widgetLiteralText(association.name, format, replacements));
+                const ownText = normalizeWhitespace(control.textContent);
+                if (ownText && !association.nodes.some(node => node.contains(control)) && ownText !== labelText) {
+                    if (normalizeWhitespace(content.textContent)) content.append(' — ');
+                    content.append(...control.childNodes);
+                }
+                if (!normalizeWhitespace(content.textContent)) return;
                 const item = clone.ownerDocument.createElement('li');
                 let state = control.getAttribute('aria-checked');
-                if (control.matches('input')) state = control.checked ? 'true' : 'false';
+                if (control.matches('input')) {
+                    const live = liveInputs.get(control) || control;
+                    state = live.indeterminate || state === 'mixed' ? 'mixed' : live.checked ? 'true' : 'false';
+                }
                 if (state === null && /^(?:checked|unchecked)$/.test(control.getAttribute('data-state'))) {
                     state = control.getAttribute('data-state') === 'checked' ? 'true' : 'false';
                 }
-                item.append(state === 'true' ? '[x] ' : state === 'false' ? '[ ] ' : state === 'mixed' ? '(partially checked) ' : '');
-                item.append(...text.childNodes);
+                const radio = control.matches('[role="radio"], input[type="radio"]');
+                const prefix = radio ? (state === 'true' ? '(selected) ' : state === 'false' ? '(not selected) ' : '') :
+                    state === 'true' ? '[x] ' : state === 'false' ? '[ ] ' : state === 'mixed' ? '(partially checked) ' : '';
+                item.append(content);
+                if (prefix) widgetPrefixContent(item, prefix);
                 widgetInlineLabel(item);
                 const list = clone.ownerDocument.createElement('ul');
                 list.append(item);
                 widgetRules?.(control, 'Checklist item and known state');
-                replaceOutputNode(control, list, debugNodes);
-                if (label) label.remove();
+                const target = label?.contains(control) ? label : control;
+                replaceOutputNode(target, list, debugNodes);
+                if (debugNodes?.has(control)) debugNodes.set(list, debugNodes.get(control));
+                if (label && label !== target) label.remove();
             });
 
             // Group only sibling choices or grids wholly made of choice buttons.
@@ -1733,7 +1801,13 @@
                 const grid = matches(parent, '[data-d-component="grid"]');
                 const units = buttons.map(button => grid ? button.parentElement : button);
                 // Do not move captions or other content across a group of choices.
-                if (units.some((unit, index) => index && units[index - 1].nextElementSibling !== unit)) continue;
+                if (units.some((unit, index) => {
+                    if (!index) return false;
+                    for (let node = units[index - 1].nextSibling; node && node !== unit; node = node.nextSibling) {
+                        if (node.nodeType !== 8 && (node.nodeType !== 3 || node.textContent.trim())) return true;
+                    }
+                    return units[index - 1].nextElementSibling !== unit;
+                })) continue;
                 if (grid && units.length !== parent.children.length) continue;
                 const list = clone.ownerDocument.createElement('ul');
                 units[0].before(widgetSection(parent, kind === 'pressable' ? 'Options' : 'Actions'), list);
@@ -1764,23 +1838,26 @@
         function prepareRenderedInterface(clone, liveInputs, format, replacements, widgetRules, debugNodes) {
             const hiddenSelector = '[hidden], [aria-hidden="true"]';
             const widgetElements = selector => [...(matches(clone, selector) ? [clone] : []), ...queryAll(clone, selector)]
-                .filter(element => element.closest(INTERFACE_ROOT_SELECTOR) && !element.closest(hiddenSelector));
+                .filter(element => element.closest(INTERFACE_ROOT_SELECTOR) && !element.closest(hiddenSelector + ', pre, code, code-block'));
+            const controlLabels = widgetControlLabels(clone);
+            const textInputTypes = new Set(['text', 'search', 'number', 'email', 'tel', 'url', 'date', 'time',
+                'datetime-local', 'month', 'week', 'color']);
+            const inputRegions = widgetElements(INTERFACE_INPUT_SELECTOR + ', [data-d-component="slider"]').filter(element =>
+                matches(element, '[data-d-component="slider"]') ? element.querySelector('[role="slider"]') : textInputTypes.has(element.type));
             // Add section labels only to calculators with an input region followed
             // by a separate results grid. No values are calculated or inferred.
             widgetElements('[data-d-component="card"]').forEach(card => {
                 const children = Array.from(card.children);
-                const input = children.find(child => child.matches('input, [data-d-component="slider"]') || child.querySelector(INTERFACE_INPUT_SELECTOR + ', [data-d-component="slider"]'));
+                const input = children.find(child => inputRegions.some(input => child === input || child.contains(input)));
                 const results = children.find(child => child.matches('[data-d-component="grid"]') &&
                     !child.querySelector('input, button, [data-d-component="slider"]') &&
                     queryAll(child, 'h1, h2, h3, h4, h5, h6').some(heading => /\d/.test(heading.textContent)) && children.indexOf(child) > children.indexOf(input));
                 if (!input || !results) return;
-                input.before(widgetSection(card, 'Inputs'));
-                results.before(widgetSection(card, 'Results'));
+                if (normalizeWhitespace(input.previousElementSibling?.textContent).toLowerCase() !== 'inputs') input.before(widgetSection(card, 'Inputs'));
+                if (normalizeWhitespace(results.previousElementSibling?.textContent).toLowerCase() !== 'results') results.before(widgetSection(card, 'Results'));
                 widgetRules?.(card, 'Calculator inputs and results');
             });
-            prepareWidgetMeaning(clone, widgetElements, widgetRules, debugNodes);
-            const textInputTypes = new Set(['text', 'search', 'number', 'email', 'tel', 'url', 'date', 'time',
-                'datetime-local', 'month', 'week', 'color']);
+            prepareWidgetMeaning(clone, widgetElements, { format, replacements, widgetRules, debugNodes, controlLabels, liveInputs });
             widgetElements(INTERFACE_INPUT_SELECTOR).forEach(input => {
                 const liveInput = liveInputs.get(input);
                 if (!liveInput?.value || !textInputTypes.has(liveInput.type)) return;
@@ -1792,15 +1869,20 @@
                 } else {
                     paragraph.textContent = liveInput.value;
                 }
-                const ids = (input.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
-                const labels = queryAll(clone, 'label').filter(label =>
-                    (label.id && ids.includes(label.id)) || (input.id && label.htmlFor === input.id));
-                const label = labels.length === 1 ? labels[0] : null;
+                const labels = controlLabels.get(input)?.nodes || [];
+                const label = labels.length === 1 && matches(labels[0], 'label') ? labels[0] : null;
                 const box = input.closest(INTERFACE_ROOT_SELECTOR);
-                if (label && label.closest(INTERFACE_ROOT_SELECTOR) === box &&
-                    !label.querySelector('input, button, a[href]') && normalizeWhitespace(label.textContent)) {
-                    paragraph.prepend(...label.childNodes, ' — ');
+                const wrapping = label?.contains(input);
+                if (label && controlLabels.get(input).scopes[0] === box &&
+                    !label.querySelector('img, canvas, button, a[href]') &&
+                    (!label.querySelector('input') || (wrapping && label.querySelectorAll('input').length === 1)) && normalizeWhitespace(label.textContent)) {
+                    paragraph.prepend(widgetLabelContent(labels, clone.ownerDocument), ' — ');
                     widgetInlineLabel(paragraph);
+                    if (wrapping) {
+                        replaceOutputNode(label, paragraph, debugNodes);
+                        if (debugNodes?.has(input)) debugNodes.set(paragraph, debugNodes.get(input));
+                        return;
+                    }
                     label.remove();
                 }
                 replaceOutputNode(input, paragraph, debugNodes);
@@ -1833,7 +1915,7 @@
                     !mark.closest('[role="slider"], svg, script, style, button, [hidden], [aria-hidden="true"]'))
                     .map(mark => normalizeWhitespace(mark.textContent)).filter(Boolean);
                 marks = [...new Set(marks)];
-                paragraph.textContent = [repeatsValue ? '' : values.join(' to '), range, ...marks].filter(Boolean).join(' · ');
+                paragraph.textContent = widgetLiteralText([repeatsValue ? '' : values.join(' to '), range, ...marks].filter(Boolean).join(' · '), format, replacements);
                 slider.replaceWith(paragraph);
             });
 
@@ -1859,8 +1941,11 @@
 
             widgetElements('h1, h2, h3, h4, h5, h6').forEach(heading => {
                 // Large figures with short units are typography, not sections.
-                if (!/^\s*[^\p{L}\d]*\d[\d,.]*(?:\s*[-–—]\s*[^\p{L}\d]*\d[\d,.]*)?(?:\s*(?:[%×x]|[kmbt]|[a-z]{1,6}))?\+?\s*$/iu.test(heading.textContent) ||
+                if (!/^\s*[^\p{L}\d]*\d[\d,.]*(?:\s*[-–—]\s*[^\p{L}\d]*\d[\d,.]*)?(?:\s*(?:[%×x]|[kmbt]|months?|years?|days?|hours?|minutes?|seconds?|mins?|secs?|usd|eur|gbp))?\+?\s*$/iu.test(heading.textContent) ||
                     !heading.closest('[data-d-component="grid-item"]')) return;
+                const hasCaption = [heading.parentElement, heading.closest('[data-d-component="grid-item"]')].some(parent =>
+                    Array.from(parent.children).some(child => matches(child, '[data-d-component="caption"]')));
+                if (!hasCaption && !/[\p{Sc}%×x+\p{L}]/u.test(heading.textContent)) return;
                 const paragraph = clone.ownerDocument.createElement('p');
                 paragraph.append(...heading.childNodes);
                 replaceOutputNode(heading, paragraph, debugNodes);
@@ -1911,8 +1996,8 @@
             const mediaSources = annotateMediaSources(element, clone, options.imageBudget || createImageBudget(options));
             let liveInputs;
             if (clone.querySelector(INTERFACE_ROOT_SELECTOR) || matches(clone, INTERFACE_ROOT_SELECTOR)) {
-                const originalInputs = queryAll(element, INTERFACE_INPUT_SELECTOR);
-                liveInputs = new Map(queryAll(clone, INTERFACE_INPUT_SELECTOR)
+                const originalInputs = queryAll(element, 'input');
+                liveInputs = new Map(queryAll(clone, 'input')
                     .map((input, index) => [input, originalInputs[index]]));
             }
             if (liveInputs) {
@@ -2184,7 +2269,7 @@
                         attributes.push(' data-d-component="unknown"');
                         continue;
                     }
-                    if (/^(?:assistant|user|card|box|grid|grid-item|row|col|text|caption|title|image|svg|carousel|carousel-item|slider|input|label|button|pressable|divider|icon|spacer|center|start|end|left|right|default|transparent|normal|medium|semibold|bold|xs|sm|md|lg|xl|2xl|list|listitem|number|range|text|checkbox|radio|group|radiogroup|columnheader|rowheader)$/.test(value)) {
+                    if (/^(?:assistant|user|card|box|grid|grid-item|row|col|text|caption|title|image|svg|carousel|carousel-item|slider|input|label|button|pressable|divider|icon|spacer|center|start|end|left|right|default|transparent|normal|medium|semibold|bold|xs|sm|md|lg|xl|2xl|list|listitem|number|range|checkbox|radio|group|radiogroup|columnheader|rowheader|password|hidden|search|email|tel|url|date|time|datetime-local|month|week|color|file|submit|reset)$/.test(value)) {
                         attributes.push(` ${key}="${value}"`);
                     }
                 }
@@ -2192,7 +2277,9 @@
                     if (node.hasAttribute(key)) attributes.push(` ${key}`);
                 }
                 if (tag === 'input' && node.checked) attributes.push(' checked');
+                if (tag === 'input' && node.type === 'checkbox' && node.indeterminate) attributes.push(' aria-checked="mixed"');
                 for (const key of ['aria-checked', 'aria-pressed', 'aria-selected', 'aria-disabled']) {
+                    if (key === 'aria-checked' && tag === 'input' && node.type === 'checkbox' && node.indeterminate) continue;
                     const value = node.getAttribute(key);
                     if (/^(?:true|false|mixed)$/.test(value)) attributes.push(` ${key}="${value}"`);
                 }
@@ -2226,7 +2313,7 @@
                     attributes.push(` src="${sanitizeHtml(placeholder)}"`);
                 }
                 if (tag === 'a' && node.hasAttribute('href')) attributes.push(' href="#example-link"');
-                if (includeUnknown && tag === 'input' && node.value) {
+                if (includeUnknown && tag === 'input' && !/^(?:password|hidden|file)$/.test(node.type) && node.value) {
                     attributes.push(` value="${sanitizeHtml(redactWidgetText(node.value).slice(0, 200))}"`);
                 } else if (tag === 'input' && node.getAttribute('type') === 'number' && node.hasAttribute('value')) {
                     attributes.push(' value="42"');
