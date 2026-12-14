@@ -4624,6 +4624,7 @@
             });
             conversation.widgetScanStatus = options.widgetScanStatus;
             conversation.widgetScanEvidence = { ...options.widgetScanEvidence, metadataOnly };
+            if (conversation.missingWidgetSnapshots.length) conversation.complete = false;
         }
 
         if (options.includeVariants === true) {
