@@ -361,6 +361,18 @@ test('checkbox names keep resolved ARIA references when another reference is mis
     assert.match(serialize('html'), /<li>\[x\] Read notes<\/li>/);
 });
 
+test('explicit ARIA references preserve hidden names without exporting unrelated hidden text', t => {
+    const { serialize } = page(t, `<div data-d-component="card">
+        <span hidden id="seats">Seats left</span><input data-d-component="input" aria-labelledby="seats" value="12">
+        <span hidden id="notes">Read notes</span><button role="checkbox" aria-checked="true" aria-labelledby="notes"></button>
+        <span hidden>Unrelated text</span></div>`);
+    const markdown = serialize();
+    assert.match(markdown, /Seats left — 12/);
+    assert.match(markdown, /- \[x\] Read notes/);
+    assert.doesNotMatch(markdown, /Unrelated text/);
+    assert.match(serialize('html'), /<li>\[x\] Read notes<\/li>/);
+});
+
 for (const component of ['grid-item', 'carousel-item']) {
     for (const heading of ['', '<h3>Example</h3>']) {
         test(`${component} code retains trailing spaces and consecutive blank lines (${heading ? 'after heading' : 'first content'})`, t => {
@@ -382,6 +394,34 @@ test('grouped choices preserve code whitespace inside their list items', t => {
     assert.match(markdown, /\*\*Options\*\*/);
     assert.ok(markdown.includes('first  \n  \n  \n      indented\n  last'), JSON.stringify(markdown));
     assert.match(markdown, /- Second/);
+});
+
+test('choice and action status stays outside leading code and links', t => {
+    const { message, serialize } = page(t, `<div data-d-component="card">
+        <button data-d-component="pressable" aria-pressed="true"><pre><code>first line</code></pre></button>
+        <button data-d-component="pressable">Second choice</button>
+        <button data-d-component="button" aria-disabled="true">Read the notes</button></div>`);
+    const link = message.ownerDocument.createElement('a');
+    link.href = 'https://example.com/notes';
+    link.textContent = 'Read the notes';
+    message.querySelector('[data-d-component="button"]').replaceChildren(link);
+    assert.match(serialize(), /- ✓\n *\n  ```\n  first line\n  ```/);
+    assert.match(serialize(), /Action: \(disabled\) \[Read the notes\]\(https:\/\/example\.com\/notes\)/);
+    assert.match(serialize('html'), /<li>✓\s*<pre><code>first line<\/code><\/pre><\/li>/);
+});
+
+test('Markdown download bundling leaves image examples inside widget code', t => {
+    const image = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+    const { serialize } = page(t, `<div data-d-component="grid">
+        <div data-d-component="grid-item"><pre><code>Example:\n\n![Literal](${image})</code></pre></div>
+        <div data-d-component="grid-item"><h3>Outer card</h3><div data-d-component="grid">
+            <div data-d-component="grid-item"><h4>Nested card</h4><pre><code>Example:\n\n![Nested literal](${image})</code></pre></div>
+        </div></div></div><p><img alt="Real image" src="${image}"></p>`);
+    const { content, images } = engine.internals.bundleMarkdownImages(serialize());
+    assert.ok(content.includes(`![Literal](${image})`), content);
+    assert.ok(content.includes(`![Nested literal](${image})`), content);
+    assert.match(content, /!\[Real image\]\(images\/image-001.gif\)/);
+    assert.equal(images.length, 1);
 });
 
 test('chart header conversion preserves content outside the column headings', t => {

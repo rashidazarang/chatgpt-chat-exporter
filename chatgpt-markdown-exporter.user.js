@@ -988,16 +988,64 @@
             return sources;
         }
 
+        function decodeSvgText(text) {
+            const entities = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+            return text.replace(/&(amp|lt|gt|quot|apos|#\d+|#x[\da-fA-F]+);/g, (entity, name) => {
+                if (name[0] !== '#') return entities[name];
+                const value = name[1] === 'x' ? parseInt(name.slice(2), 16) : Number(name.slice(1));
+                return value > 0 && value <= 0x10ffff && !(value >= 0xd800 && value <= 0xdfff)
+                    ? String.fromCodePoint(value) : entity;
+            });
+        }
+
+        function svgTextLabels(source) {
+            // Read text from the bounded SVG string. DOMParser is a Trusted Types
+            // sink in Chromium, even when called with the SVG MIME type.
+            const tokens = /<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[([\s\S]*?)\]\]>|<(\/?)([A-Za-z_][\w.:-]*)((?:[^<>"']|"[^"]*"|'[^']*')*)>|([^<]+)/gy;
+            const stack = [];
+            const labels = new Set();
+            let captured = [];
+            let labelDepth = 0;
+            let hasRoot = false;
+            let cursor = 0;
+            for (const token of source.matchAll(tokens)) {
+                cursor += token[0].length;
+                const [, cdata, closing, tag, attributes, text] = token;
+                if (!tag) {
+                    if (labelDepth && cdata !== undefined) captured.push(cdata);
+                    if (labelDepth && text) captured.push(decodeSvgText(text));
+                    if (!stack.length && (cdata !== undefined || text?.trim())) return '';
+                    continue;
+                }
+                if (closing) {
+                    if (attributes.trim() || stack.pop() !== tag) return '';
+                    if (labelDepth === stack.length + 1) {
+                        const label = normalizeWhitespace(captured.join(''));
+                        if (label) labels.add(label);
+                        labelDepth = 0;
+                        captured = [];
+                    }
+                    continue;
+                }
+                const name = tag.split(':').at(-1);
+                if (!stack.length) {
+                    if (hasRoot || name !== 'svg') return '';
+                    hasRoot = true;
+                }
+                if (attributes.endsWith('/')) continue;
+                stack.push(tag);
+                if (!labelDepth && /^(?:title|desc|text)$/.test(name)) labelDepth = stack.length;
+            }
+            return cursor === source.length && !stack.length ? [...labels].join(' · ').slice(0, 2000) : '';
+        }
+
         function svgImageLabel(element) {
             if (!matches(element, 'img[data-d-component="svg"]')) return '';
             const source = element.getAttribute('src') || '';
             const prefix = WIDGET_SVG_PREFIX.exec(source);
             if (!prefix || source.length > MAX_WIDGET_SVG_LENGTH) return '';
             try {
-                const parser = new (getWindow(element.ownerDocument).DOMParser)();
-                const svg = parser.parseFromString(decodeURIComponent(source.slice(prefix[0].length)), 'image/svg+xml').documentElement;
-                if (svg.localName !== 'svg') return '';
-                return [...new Set(queryAll(svg, 'title, desc, text').map(node => normalizeWhitespace(node.textContent)).filter(Boolean))].join(' · ').slice(0, 2000);
+                return svgTextLabels(decodeURIComponent(source.slice(prefix[0].length)).replace(/^\uFEFF/, ''));
             } catch (error) {
                 return '';
             }
@@ -1274,7 +1322,7 @@
                 // A card is one unit even when it contains several paragraphs.
                 return content ? `\n\n- ${content.replace(/\n/g, '\n  ')}\n\n` : '';
             }
-            if (matches(node, ':is([data-d-component="caption"], [data-d-component="label"], [data-d-component="card"], [data-d-component="box"], [data-d-component="grid-item"], [data-d-component="carousel-item"]):not([data-d-inline])')) {
+            if (matches(node, ':is([data-d-component="caption"], [data-d-component="label"], [data-d-component="card"], [data-d-component="box"]):not([data-d-inline])')) {
                 const content = serializeMarkdownChildren(node, context).trim();
                 return content ? `\n\n${content}\n\n` : '';
             }
@@ -1531,6 +1579,7 @@
         const INTERFACE_ROOT_SELECTOR = '[data-d-component="card"], [data-d-component="box"], [data-d-component="grid"], [data-d-component="carousel"]';
 
         const INTERFACE_INPUT_SELECTOR = 'input[data-d-component="input"]';
+        const WIDGET_HIDDEN_SELECTOR = '[hidden], [aria-hidden="true"]';
 
         function widgetGridColumns(grid) {
             const columns = /^repeat\(\s*([1-6])\s*,\s*minmax\(\s*0(?:px)?\s*,\s*1fr\s*\)\s*\)$/.exec(grid.style.gridTemplateColumns);
@@ -1648,9 +1697,14 @@
         }
 
         function widgetPrefixContent(container, text) {
-            const first = Array.from(container.childNodes).find(node => node.nodeType === 1 || node.textContent.trim());
-            const block = first?.nodeType === 1 ? first.querySelector('p, h1, h2, h3, h4, h5, h6') || first : null;
-            (block || container).prepend(text);
+            const firstContent = node => Array.from(node.childNodes).find(child =>
+                child.nodeType === 1 || (child.nodeType === 3 && child.textContent.trim()));
+            let first = firstContent(container);
+            while (matches(first, 'div')) first = firstContent(first);
+            // Keep the prefix outside links, lists and code, even when they are
+            // the first content in the button.
+            const block = matches(first, 'p, h1, h2, h3, h4, h5, h6') ? first : container;
+            block.prepend(text);
         }
 
         function widgetLiteralText(text, format, replacements) {
@@ -1675,8 +1729,10 @@
                 const referenced = [...new Set(references)].map(id => ids.get(id)).filter(Boolean);
                 const nodes = referenced.length ? referenced :
                     labels.get(control.id) || (control.closest('label') ? [control.closest('label')] : []);
-                const visible = nodes.filter(node => !node.closest('pre, code, code-block'));
-                result.set(control, { nodes: visible, scopes: visible.map(node => node.closest(INTERFACE_ROOT_SELECTOR)),
+                // Explicit ARIA references can name a control from hidden text.
+                const names = nodes.filter(node => !node.closest('pre, code, code-block') &&
+                    (referenced.length || !node.closest(WIDGET_HIDDEN_SELECTOR)));
+                result.set(control, { nodes: names, scopes: names.map(node => node.closest(INTERFACE_ROOT_SELECTOR)),
                     name: normalizeWhitespace(control.getAttribute('aria-label') || '') });
             });
             return result;
@@ -1852,11 +1908,9 @@
             }
         }
 
-        function prepareRenderedInterface(clone, liveInputs, format, replacements, widgetRules, debugNodes) {
-            const hiddenSelector = '[hidden], [aria-hidden="true"]';
+        function prepareRenderedInterface(clone, liveInputs, controlLabels, format, replacements, widgetRules, debugNodes) {
             const widgetElements = selector => [...(matches(clone, selector) ? [clone] : []), ...queryAll(clone, selector)]
-                .filter(element => element.closest(INTERFACE_ROOT_SELECTOR) && !element.closest(hiddenSelector + ', pre, code, code-block'));
-            const controlLabels = widgetControlLabels(clone);
+                .filter(element => element.closest(INTERFACE_ROOT_SELECTOR) && !element.closest(WIDGET_HIDDEN_SELECTOR + ', pre, code, code-block'));
             const textInputTypes = new Set(['text', 'search', 'number', 'email', 'tel', 'url', 'date', 'time',
                 'datetime-local', 'month', 'week', 'color']);
             const inputRegions = widgetElements(INTERFACE_INPUT_SELECTOR + ', [data-d-component="slider"]').filter(element =>
@@ -2019,13 +2073,13 @@
             annotatePreWrapElements(element, clone);
             const mediaSources = annotateMediaSources(element, clone, options.imageBudget || createImageBudget(options));
             let liveInputs;
+            let controlLabels;
             if (clone.querySelector(INTERFACE_ROOT_SELECTOR) || matches(clone, INTERFACE_ROOT_SELECTOR)) {
                 const originalInputs = queryAll(element, 'input');
                 liveInputs = new Map(queryAll(clone, 'input')
                     .map((input, index) => [input, originalInputs[index]]));
-            }
-            if (liveInputs) {
-                queryAll(clone, '[hidden], [aria-hidden="true"]').forEach(element => {
+                controlLabels = widgetControlLabels(clone);
+                queryAll(clone, WIDGET_HIDDEN_SELECTOR).forEach(element => {
                     if (element.closest(INTERFACE_ROOT_SELECTOR) || element.querySelector(INTERFACE_ROOT_SELECTOR)) element.remove();
                 });
             }
@@ -2035,7 +2089,7 @@
             // Cards implemented as buttons disappear with the rest of the UI if
             // they are not converted first (issue #32).
             processCards(clone, format, replacements, debugNodes);
-            if (liveInputs) prepareRenderedInterface(clone, liveInputs, format, replacements, recordRule, debugNodes);
+            if (liveInputs) prepareRenderedInterface(clone, liveInputs, controlLabels, format, replacements, recordRule, debugNodes);
             removeUiElements(clone);
             if (options.stripMessageMetadata) {
                 queryAll(clone, MESSAGE_TIMESTAMP_SELECTOR).forEach(element => element.remove());
@@ -6346,7 +6400,7 @@
             const decode = win?.atob?.bind(win) || (typeof atob === 'function' ? atob : null);
             if (!decode) return { content, images };
 
-            const tokens = /^([ \t>]*)(`{3,}|~{3,})([^\n]*)(?:\n|$)|(`+)|(!\[)|<(\/?)(small|pre|code)\b[^<>\n]*>/gmi;
+            const tokens = /^([ \t>]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)*)(`{3,}|~{3,})([^\n]*)(?:\n|$)|(`+)|(!\[)|<(\/?)(small|pre|code)\b[^<>\n]*>/gmi;
             const html = [];
             const parts = [];
             let fence = null;
@@ -6374,10 +6428,21 @@
                 if (html.length) continue;
                 if (fenceRun) {
                     const indent = indentation.replace(/> ?/g, '').replace(/\t/g, '    ');
-                    if (indent.length <= 3) {
-                        if (fence) {
-                            if (fenceRun[0] === fence[0] && fenceRun.length >= fence.length && !info.trim()) fence = null;
-                        } else if (fenceRun[0] !== '`' || !info.includes('`')) fence = fenceRun;
+                    const listMarker = Boolean(indent.trim());
+                    if (fence) {
+                        if (!listMarker && indent.length >= fence.indent && indent.length <= fence.indent + 3 && fenceRun[0] === fence.run[0] &&
+                            fenceRun.length >= fence.run.length && !info.trim()) fence = null;
+                    } else if (fenceRun[0] !== '`' || !info.includes('`')) {
+                        // A widget can start its fence on the list marker or on a
+                        // later, deeply indented line. Require a matching close for
+                        // deeply indented openers so prose cannot consume the rest.
+                        const nested = listMarker || indent.length > 3;
+                        if (!listMarker && nested) {
+                            const closing = new RegExp('\n' + indent + fenceRun + '[ \\t]*(?=\\r?\\n|$)', 'g');
+                            closing.lastIndex = tokens.lastIndex - 1;
+                            if (!closing.test(content)) continue;
+                        }
+                        fence = { run: fenceRun, indent: nested ? indent.length : 0 };
                     }
                     continue;
                 }

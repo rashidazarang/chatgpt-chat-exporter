@@ -109,6 +109,9 @@ test('text-only Markdown still downloads a plain file', async ({ page }) => {
 
 for (const format of ['markdown', 'html', 'pdf']) {
     test(`${format}: widget meaning preserves choices, checklist state, and calculator sections`, async ({ page }) => {
+        const svg = 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32">
+            <title>Ticket sales</title><!-- <text>Ignored comment</text> -->
+            <text>Adult &amp; child <tspan>tickets</tspan> &#x20AC;</text><desc><![CDATA[Prices < estimates]]></desc></svg>`);
         const turns = `<div data-message-author-role="assistant"><div data-d-component="card"><h3>Calculator</h3>
             <div data-d-component="box"><label data-d-component="label" id="visitors">Visitors</label>
                 <input data-d-component="input" type="number" aria-labelledby="visitors" value="100"></div>
@@ -124,6 +127,7 @@ for (const format of ['markdown', 'html', 'pdf']) {
                 <span id="cost">Ticket cost</span><input data-d-component="input" aria-labelledby="missing cost" value="12"></div>
             <div data-d-component="grid"><div data-d-component="grid-item"><h3>Example</h3>
                 <pre><code>first  \n\n\n    indented\nlast</code></pre></div></div>
+            <div data-d-component="box"><img data-d-component="svg" src="${svg}"></div>
             <div data-d-component="card"><button data-d-component="pressable">Before qualification</button>
                 Important qualification.<button data-d-component="pressable">After qualification</button></div></div>`;
         const errors = await mount(page, { turns, strict: true });
@@ -146,6 +150,10 @@ for (const format of ['markdown', 'html', 'pdf']) {
         expect(output.content).toContain('(partially checked) Check details');
         expect(output.content).toContain('Annual visitors — 48000');
         expect(output.content).toContain('Ticket cost — 12');
+        expect(output.content).toContain(format === 'markdown'
+            ? 'Graphic text: Ticket sales · Adult \\& child tickets € · Prices \\< estimates'
+            : 'Graphic text: Ticket sales · Adult &amp; child tickets € · Prices &lt; estimates');
+        expect(output.content).not.toContain('Ignored comment');
         expect(output.content.indexOf('Before qualification')).toBeLessThan(output.content.indexOf('Important qualification.'));
         expect(output.content.indexOf('Important qualification.')).toBeLessThan(output.content.indexOf('After qualification'));
         expect(output.content).not.toContain('****');
