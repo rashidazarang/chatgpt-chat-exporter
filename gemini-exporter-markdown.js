@@ -1860,6 +1860,105 @@
             return describe(root, 0);
         }
 
+        function redactWidgetText(value) {
+            return String(value).replace(/[\p{L}\p{M}]/gu, 'x').replace(/\p{N}/gu, '0')
+                .replace(/[^\s\x20-\x7e]/gu, '•');
+        }
+
+        // Repro fixtures retain layout and text-node boundaries. Rebuild markup
+        // from an allowlist so the downloaded HTML carries no active page code.
+        function widgetReproMarkup(root, prefix) {
+            let remaining = 1200;
+            const aliases = new Map();
+            const alias = value => {
+                if (!aliases.has(value)) aliases.set(value, `fixture-${prefix}-${aliases.size + 1}`);
+                return aliases.get(value);
+            };
+            const describe = (node, depth) => {
+                if (--remaining < 0 || depth > 64) return '<!-- fixture limit reached -->';
+                if (node.nodeType === 3) return sanitizeHtml(redactWidgetText(node.nodeValue.slice(0, 500)));
+                if (node.nodeType !== 1) return '';
+                const name = node.localName;
+                if (['script', 'style', 'iframe', 'object', 'template', 'link', 'meta'].includes(name)) return '';
+                const tag = /^(?:a|article|b|blockquote|br|button|canvas|code|div|em|figure|figcaption|h[1-6]|hr|img|input|label|li|p|pre|section|span|strong|table|tbody|td|th|thead|tr|ul|ol)$/.test(name) ? name : 'div';
+                const attributes = [];
+                for (const key of ['data-d-component', 'data-d-direction', 'data-d-align', 'data-d-variant', 'data-d-size', 'data-d-weight',
+                    'data-d-text-align', 'data-message-author-role', 'data-message-role', 'role', 'type']) {
+                    const value = node.getAttribute(key);
+                    if (/^(?:assistant|user|card|box|grid|grid-item|row|col|text|caption|title|image|svg|carousel|carousel-item|slider|input|label|button|pressable|divider|icon|spacer|center|start|end|left|right|default|transparent|normal|medium|semibold|bold|xs|sm|md|lg|xl|2xl|list|listitem|number|range|text)$/.test(value)) {
+                        attributes.push(` ${key}="${value}"`);
+                    }
+                }
+                for (const key of ['hidden', 'data-d-inline', 'data-d-image-frame', 'data-d-auto-spacing', 'data-d-has-width', 'data-d-has-height']) {
+                    if (node.hasAttribute(key)) attributes.push(` ${key}`);
+                }
+                if (node.getAttribute('aria-hidden') === 'true') attributes.push(' aria-hidden="true"');
+                for (const key of ['id', 'for', 'aria-labelledby', 'data-message-id', 'data-message-uuid',
+                    'data-chatgpt-search-message-ids', 'data-turn-key']) {
+                    const value = node.getAttribute(key);
+                    if (value?.trim()) attributes.push(` ${key}="${value.trim().split(/\s+/).slice(0, 20).map(alias).join(' ')}"`);
+                }
+                const unitKey = node.getAttribute('data-chatgpt-search-unit-key');
+                if (unitKey) {
+                    const role = /:(assistant|user)$/.exec(unitKey)?.[0] || '';
+                    attributes.push(` data-chatgpt-search-unit-key="${alias(unitKey)}${role}"`);
+                }
+                if (node.hasAttribute('alt')) attributes.push(` alt="${sanitizeHtml(redactWidgetText(node.getAttribute('alt')).slice(0, 200))}"`);
+                if (tag === 'img') {
+                    const source = node.getAttribute('src') || '';
+                    const placeholder = node.getAttribute('data-d-component') === 'svg' || WIDGET_SVG_PREFIX.test(source)
+                        ? 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><rect width="64" height="32" fill="#aaa"/></svg>')
+                        : /^https?:\/\//i.test(source) ? 'https://example.invalid/widget-image.png'
+                            : 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+                    attributes.push(` src="${sanitizeHtml(placeholder)}"`);
+                }
+                if (tag === 'a' && node.hasAttribute('href')) attributes.push(' href="#example-link"');
+                if (tag === 'input' && node.getAttribute('type') === 'number' && node.hasAttribute('value')) {
+                    attributes.push(' value="42"');
+                }
+                for (const key of ['aria-valuemin', 'aria-valuemax', 'aria-valuenow']) {
+                    if (node.hasAttribute(key)) attributes.push(` ${key}="${key === 'aria-valuemin' ? 0 : key === 'aria-valuemax' ? 100 : 50}"`);
+                }
+                const styles = ['width', 'height', 'max-width', 'aspect-ratio', 'background-color', 'grid-template-columns', 'gap', '--grid-item-column']
+                    .flatMap(key => {
+                        const value = node.style?.getPropertyValue(key).trim() || '';
+                        return /^(?:[\d.]+(?:px|%|rem)?|[\d.]+\s*\/\s*[\d.]+|#[\da-f]{3,8}|rgba?\([\d.,%\s]+\)|var\(--color-surface-tertiary\)|repeat\(\d+,\s*minmax\(0(?:px)?,\s*1fr\)\)|span \d+)$/i.test(value)
+                            ? [`${key}:${value}`] : [];
+                    });
+                if (styles.length) attributes.push(` style="${styles.join(';')}"`);
+                const opening = `<${tag}${attributes.join('')}>`;
+                if (['br', 'hr', 'img', 'input'].includes(tag)) return opening;
+                const children = [];
+                for (const child of node.childNodes) {
+                    children.push(describe(child, depth + 1));
+                    if (remaining <= 0) break;
+                }
+                return `${opening}${children.join('')}</${tag}>`;
+            };
+            return describe(root, 0);
+        }
+
+        function widgetReproSource(nodes) {
+            let remaining = 1200;
+            const describe = node => {
+                if (--remaining < 0) return '<!-- fixture limit reached -->';
+                if (!node.name) return redactWidgetText(typeof node === 'string' ? node : node.raw || '').slice(0, 500);
+                const attributes = [...node.attributes].filter(([key]) =>
+                    /^(?:direction|align|justify|size|variant|label|title|href|src|alt|value|width|height|gap|columns)$/.test(key))
+                    .map(([key, value]) => ` ${key}="${sanitizeHtml(redactWidgetText(value).slice(0, 200))}"`).join('');
+                return `<${node.name}${attributes}>${sequence(node.children)}</${node.name}>`;
+            };
+            const sequence = children => {
+                const result = [];
+                for (const child of children) {
+                    result.push(describe(child));
+                    if (remaining <= 0) break;
+                }
+                return result.join('');
+            };
+            return sequence(nodes);
+        }
+
         function widgetDiagnosticTrace(error) {
             const name = /^(?:Error|TypeError|RangeError|ReferenceError|SyntaxError|InvalidStateError|SecurityError)$/.test(error?.name)
                 ? error.name : 'Error';
@@ -3954,21 +4053,32 @@
             conversation.metadataStatus = 'enriched';
             if (options.missingWidgetSnapshots?.size) {
                 const exportedNumbers = new Map(Array.from(exportedEntries, ([message, entry]) => [entry, message.index + 1]));
+                let metadataOnly = 0;
                 conversation.missingWidgetSnapshots = entries.flatMap((entry, index) => {
                     const issue = options.missingWidgetSnapshots.get(String(entry.message.id || entry.nodeId));
                     if (!issue) return [];
                     const stored = entry.message;
                     const metadataKeys = Object.keys(stored.metadata || {}).filter(key => DIL_METADATA_KEY.test(key));
                     const source = payloadContentText(stored.content);
+                    const parsed = mayHoldDilSource(source) ? parseDil(source) : null;
+                    const messageNumber = exportedNumbers.get(entry);
+                    // Progress records can carry a widget marker and a fallback
+                    // alongside the final reply. A marker alone does not establish
+                    // that an otherwise unobserved, superseded record rendered.
+                    if (!messageNumber && !issue.markup && !parsed?.evidence) {
+                        metadataOnly++;
+                        return [];
+                    }
                     return [{
-                        ...issue, branchPosition: index + 1, messageNumber: exportedNumbers.get(entry),
+                        ...issue, branchPosition: index + 1, messageNumber,
                         metadataKeys, hasFallback: Boolean(dilFallbackMarkdown(stored)), sourceLength: source.length,
-                        hasInterfaceSource: mayHoldDilSource(source) && parseDil(source).evidence
+                        hasInterfaceSource: Boolean(parsed?.evidence),
+                        reproSource: parsed?.evidence ? widgetReproSource(parsed.nodes) : ''
                     }];
                 });
                 conversation.widgetScanStatus = options.widgetScanStatus;
-                conversation.widgetScanEvidence = options.widgetScanEvidence;
-                conversation.complete = false;
+                conversation.widgetScanEvidence = { ...options.widgetScanEvidence, metadataOnly };
+                if (conversation.missingWidgetSnapshots.length) conversation.complete = false;
             }
 
             if (options.includeVariants === true) {
@@ -4439,6 +4549,7 @@
             const reachedWidgetTurns = new Map();
             const unmatchedWidgetTurns = new Map();
             const widgetCaptureFailures = new Map();
+            const fixtureSamples = new Map();
             let widgetSample = '';
             let assistantSample = '';
             // Returns how many turns on screen are not readable yet. Only those
@@ -4455,7 +4566,7 @@
                         const scope = messageScope(messageElement, provider);
                         for (const id of providerIds(providerMessageId(messageElement, provider))) {
                             if (id !== interfaceId && options.interfaceIds.has(id) && !unmatchedWidgetTurns.has(id)) {
-                                unmatchedWidgetTurns.set(id, widgetDiagnosticMarkup(scope));
+                                unmatchedWidgetTurns.set(id, { markup: widgetDiagnosticMarkup(scope), scope });
                             }
                         }
                         if (!interfaceId || state.renderedInterfaces.has(interfaceId)) return;
@@ -4464,9 +4575,18 @@
                         if (options.interfaceIds.has(interfaceId) || hasWidget) {
                             const previous = reachedWidgetTurns.get(interfaceId);
                             if (!previous || (hasWidget && !previous.hasWidget)) {
-                                reachedWidgetTurns.set(interfaceId, { hasWidget, markup: widgetDiagnosticMarkup(scope) });
+                                reachedWidgetTurns.set(interfaceId, { hasWidget, markup: widgetDiagnosticMarkup(scope), scope });
                             }
-                            if (hasWidget && !widgetSample) widgetSample = reachedWidgetTurns.get(interfaceId).markup;
+                            if (hasWidget) {
+                                const widget = [scope, ...queryAll(scope, INTERFACE_ROOT_SELECTOR)]
+                                    .find(node => matches(node, INTERFACE_ROOT_SELECTOR) && !node.closest('[hidden], [aria-hidden="true"]'));
+                                if (!widgetSample) widgetSample = widgetDiagnosticMarkup(widget);
+                                const shape = [widget, ...queryAll(widget, '[data-d-component]').slice(0, 20)]
+                                    .map(node => node.getAttribute('data-d-component')).join(' ');
+                                if (fixtureSamples.size < 4 && !fixtureSamples.has(shape)) {
+                                    fixtureSamples.set(shape, widgetReproMarkup(scope, `reference-${fixtureSamples.size + 1}`));
+                                }
+                            }
                         } else if (!hasWidget && isValidMessage(messageElement, provider)) {
                             inspectedAssistants.add(interfaceId);
                             return;
@@ -4766,12 +4886,17 @@
                     for (const id of new Set([...options.interfaceIds, ...reachedWidgetTurns.keys()])) {
                         if (state.renderedInterfaces.has(id)) continue;
                         const turn = reachedWidgetTurns.get(id);
+                        const unmatched = unmatchedWidgetTurns.get(id);
                         const trace = widgetCaptureFailures.get(id);
                         const reason = trace ? 'Widget capture threw an error' :
                             turn?.hasWidget ? 'Widget was visible but no snapshot was captured' :
                                 turn ? 'Matching turn was reached but no widget was visible' :
                                     unmatchedWidgetTurns.has(id) ? 'Message ID was seen but the turn could not be matched' : 'Matching turn was not reached';
-                        missingWidgetSnapshots.set(id, { reason, markup: turn?.markup || unmatchedWidgetTurns.get(id), trace });
+                        const scope = turn?.scope || unmatched?.scope;
+                        missingWidgetSnapshots.set(id, {
+                            reason, markup: turn?.markup || unmatched?.markup, trace,
+                            reproMarkup: scope ? widgetReproMarkup(scope, `turn-${missingWidgetSnapshots.size + 1}`) : ''
+                        });
                     }
                     const conversation = await renderConversationFromPayload(options.interfacePayload, doc, provider, {
                         ...options,
@@ -4783,7 +4908,8 @@
                         widgetScanEvidence: {
                             selector: messageSelector,
                             matchedAssistants: inspectedAssistants.size, eligibleAssistants: options.assistantIds.size,
-                            capturedWidgets: state.renderedInterfaces.size, widgetSample, assistantSample
+                            capturedWidgets: state.renderedInterfaces.size, widgetSample, assistantSample,
+                            fixtureSamples: [...fixtureSamples.values()]
                         }
                     });
                     if (conversation) {
@@ -5078,6 +5204,7 @@
                 `DOM selector: ${scan.selector || '(none matched)'}`,
                 `Assistant records inspected: ${scan.matchedAssistants} of ${scan.eligibleAssistants}`,
                 `Widget snapshots captured: ${scan.capturedWidgets}`,
+                ...(scan.metadataOnly ? [`Unmatched records with widget metadata only and no standalone export: ${scan.metadataOnly}`] : []),
                 `Missing widget snapshots: ${missing.length}`,
                 ...missing.flatMap(({ branchPosition, messageNumber, reason, metadataKeys, hasFallback, sourceLength, hasInterfaceSource, markup, trace }) => [
                     `- Stored branch position ${branchPosition}${messageNumber ? ` (exported message ${messageNumber})` : ''}: ${reason}.`,
@@ -5087,7 +5214,26 @@
                     markup ? `  Redacted DOM: ${markup}` : '  DOM: no matching element available to capture.'
                 ]),
                 ...(scan.widgetSample ? ['', `Reference widget DOM from the same scan (redacted): ${scan.widgetSample}`] :
-                    scan.assistantSample ? ['', `Reference assistant turn from the same scan (redacted): ${scan.assistantSample}`] : [])
+                    scan.assistantSample ? ['', `Reference assistant turn from the same scan (redacted): ${scan.assistantSample}`] : []),
+                '', 'For reproduction, attach the redacted HTML fixture from the export dialog.'
+            ].join('\n');
+        }
+
+        function widgetDiagnosticFixture(conversation) {
+            const examples = conversation.missingWidgetSnapshots.flatMap(issue => {
+                const dom = issue.reproMarkup ? `<h3>Captured DOM</h3>${issue.reproMarkup}` : '';
+                const source = issue.reproSource ? `<h3>Stored widget source</h3><pre>${sanitizeHtml(issue.reproSource)}</pre>` : '';
+                return dom || source ? [`<section><h2>Stored branch position ${issue.branchPosition}</h2>${dom}${source}</section>`] : [];
+            });
+            const samples = conversation.widgetScanEvidence.fixtureSamples.map((sample, index) =>
+                `<section><h2>Reference widget ${index + 1}</h2>${sample}</section>`);
+            return [
+                '<!doctype html><html lang="en"><meta charset="utf-8"><title>Redacted widget export fixture</title>',
+                '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'">',
+                '<h1>Redacted widget export fixture</h1>',
+                '<p>Text, control values, and media are synthetic. Recognized layout styles and component attributes are preserved. Large trees may be truncated.</p>',
+                `<pre>${sanitizeHtml(widgetDiagnosticReport(conversation))}</pre>`,
+                ...examples, ...samples, '</html>'
             ].join('\n');
         }
 
@@ -5545,7 +5691,7 @@
             }
         }
 
-        function showWidgetDiagnostic(doc, report, notice) {
+        function showWidgetDiagnostic(doc, report, notice, fixture) {
             const dialog = doc.createElement('dialog');
             if (typeof dialog.showModal !== 'function') return false;
             dialog.setAttribute('data-chat-exporter-ui', '');
@@ -5579,6 +5725,10 @@
             close.style.cssText = 'padding:8px 14px;border:1px solid #a3a3a3;border-radius:7px;background:#fff;color:#161616;cursor:pointer';
             const status = doc.createElement('span');
             status.setAttribute('role', 'status');
+            const download = doc.createElement('button');
+            download.textContent = 'Download redacted HTML fixture';
+            download.style.cssText = close.style.cssText;
+            download.addEventListener('click', () => downloadFile(doc, fixture, 'chat-exporter-widget-fixture.html', 'text/html;charset=utf-8'));
             copy.addEventListener('click', async () => {
                 try {
                     await doc.defaultView.navigator.clipboard.writeText(report);
@@ -5592,7 +5742,7 @@
             close.addEventListener('click', () => dialog.close());
             dialog.addEventListener('close', () => dialog.remove(), { once: true });
 
-            actions.append(copy, ' ', close, status);
+            actions.append(copy, download, close, status);
             dialog.append(heading, explanation, field, actions);
             doc.body.append(dialog);
             dialog.showModal();
@@ -5644,7 +5794,7 @@
                 const report = widgetDiagnosticReport(conversation, format);
                 if (report) {
                     const notice = incompleteNotice(conversation);
-                    if (!showWidgetDiagnostic(doc, report, notice) && typeof win?.alert === 'function') win.alert(notice);
+                    if (!showWidgetDiagnostic(doc, report, notice, widgetDiagnosticFixture(conversation)) && typeof win?.alert === 'function') win.alert(notice);
                 } else {
                     const message = `Chat Exporter: this export may be incomplete — ${conversation.messages.length} messages captured` +
                         (conversation.expectedMessages ? ` of ${conversation.expectedMessages} in the conversation` : '') +

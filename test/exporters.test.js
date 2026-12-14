@@ -3520,6 +3520,15 @@ test('Markdown keeps images from mounted and off-screen widgets whose stored rep
             '\n\n**Stored reply (may include initial widget values)**\n\nStored Marley archive');
         assert.equal(scroller.scrollTop, 0);
     }
+
+    widget.metadata = {};
+    const progressRecord = payload.mapping['node-msg-6'].message;
+    progressRecord.author.role = 'assistant';
+    progressRecord.metadata = { model_dil_v2: { fallbackMarkdown: 'Working on the archive notes' } };
+    const metadataOnly = await engine.extractConversationFull({ ...options, scroll: false });
+    assert.equal(metadataOnly.complete, true);
+    assert.equal(metadataOnly.widgetScanEvidence.metadataOnly, 1);
+    assert.deepEqual(metadataOnly.missingWidgetSnapshots, []);
 });
 
 test('a widget capture error keeps the stored reply and reports a redacted DOM and trace', async t => {

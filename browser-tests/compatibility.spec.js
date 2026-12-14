@@ -391,7 +391,12 @@ test('signed-in Markdown downloads include images from off-screen widgets missin
     await expect(page.getByAltText('Uprising sleeve')).toHaveCount(1);
     await expect(page.getByAltText('Exodus sleeve')).toHaveCount(0);
 
+    const storedParts = payload.mapping.n1.message.content.parts;
+    payload.mapping.n1.message.content.parts = ['<card gap={3}><title>Private album</title><Image src="https://private.example/cover.png"/></card>'];
     payload.mapping.n1.message.metadata.model_dil_v2 = {};
+    const mountedParts = payload.mapping.n5.message.content.parts;
+    payload.mapping.n5.message.content.parts = ['<card gap={3}><title>Private notes</title><Image src="https://private.example/notes.png"/></card>'];
+    payload.mapping.n5.message.metadata.model_dil_v2 = {};
     await page.evaluate(async () => {
         Object.defineProperty(navigator, 'clipboard', {
             value: { writeText: async report => { window.copiedWidgetReport = report; } }
@@ -404,16 +409,35 @@ test('signed-in Markdown downloads include images from off-screen widgets missin
     await expect(dialog.getByRole('heading', { name: 'Export incomplete' })).toBeVisible();
     await expect(dialog).toHaveCSS('border-top-width', '6px');
     const report = await dialog.getByRole('textbox').inputValue();
-    expect(report).toContain('Missing widget snapshots: 1');
+    expect(report).toContain('Missing widget snapshots: 2');
     expect(report).toContain('Stored branch position 2 (exported message 2): Matching turn was not reached.');
+    expect(report).toContain('Stored branch position 6 (exported message 6): Matching turn was reached but no widget was visible.');
     expect(report).toContain('Reference widget DOM from the same scan (redacted)');
     expect(report).not.toContain('Exodus sleeve');
     await dialog.getByRole('button', { name: 'Copy report' }).click();
     expect(await page.evaluate(() => window.copiedWidgetReport)).toBe(report);
+    const savingFixture = page.waitForEvent('download');
+    await dialog.getByRole('button', { name: 'Download redacted HTML fixture' }).click();
+    const fixture = await downloadedText(await savingFixture);
+    expect(fixture).toContain('data-d-component="card"');
+    expect(fixture).toContain('data-chatgpt-search-unit-key="fixture-');
+    expect(fixture).toContain('<p>xxxxxxx xxxxxx 0 xx xxx xxxxxxxx xxxxxxxxxx.</p>');
+    expect(fixture).toContain('src="data:image/svg+xml,');
+    expect(fixture).toContain('&lt;card&gt;&lt;title&gt;xxxxxxx xxxxx&lt;/title&gt;');
+    const mountedFixture = fixture.match(/<section><h2>Stored branch position 6<\/h2>(.*?)<\/section>/s)[1];
+    expect(mountedFixture).toContain('<h3>Captured DOM</h3>');
+    expect(mountedFixture).toContain('<h3>Stored widget source</h3><pre>&lt;card&gt;&lt;title&gt;xxxxxxx xxxxx&lt;/title&gt;');
+    expect(fixture).not.toContain('Uprising sleeve');
+    expect(fixture).not.toContain('Synthetic turn');
+    expect(fixture).not.toContain('private.example');
+    expect(fixture).not.toContain('Private notes');
     await dialog.getByRole('button', { name: 'Close' }).click();
     await expect(dialog).toHaveCount(0);
 
     delete payload.mapping.n1.message.metadata.model_dil_v2;
+    payload.mapping.n1.message.content.parts = storedParts;
+    delete payload.mapping.n5.message.metadata.model_dil_v2;
+    payload.mapping.n5.message.content.parts = mountedParts;
     const downloading = page.waitForEvent('download');
     await page.evaluate(async () => {
         await window.ChatExporterEngine.exportConversationFull({
