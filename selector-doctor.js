@@ -2301,7 +2301,40 @@
         }
 
         function redactWidgetText(value) {
-            return String(value).replace(/[\p{L}\p{M}]/gu, 'x').replace(/\p{N}/gu, '0')
+            // Debug output can contain HTML entities inside Markdown text (for
+            // example, `&#39;`). Redact the character represented by an entity,
+            // rather than changing the entity spelling into invalid markup. A
+            // short allowlist covers common punctuation and whitespace entities;
+            // unknown names are masked completely so encoded text cannot bypass
+            // redaction.
+            const namedEntities = {
+                amp: '&', apos: "'", gt: '>', lt: '<', quot: '"', nbsp: ' ',
+                ndash: '–', mdash: '—', hellip: '…', lsquo: '‘', rsquo: '’',
+                ldquo: '“', rdquo: '”', bull: '•', middot: '·', copy: '©',
+                reg: '®', trade: '™', euro: '€', pound: '£', yen: '¥', cent: '¢',
+                deg: '°', plusmn: '±', times: '×', divide: '÷'
+            };
+            const decodeEntity = entity => {
+                const numeric = /^&#(?:x([\da-f]+)|(\d+));$/i.exec(entity);
+                if (numeric) {
+                    const codePoint = Number.parseInt(numeric[1] || numeric[2], numeric[1] ? 16 : 10);
+                    if (codePoint > 0 && codePoint <= 0x10ffff && !(codePoint >= 0xd800 && codePoint <= 0xdfff)) {
+                        return String.fromCodePoint(codePoint);
+                    }
+                    return 'x';
+                }
+                return namedEntities[entity.slice(1, -1).toLowerCase()] ?? 'x';
+            };
+            let decoded = String(value);
+            // A serialized text value may itself contain an escaped entity (for
+            // example `&amp;quot;` in an attribute preview). Decode only a few
+            // layers, enough to preserve its punctuation without unbounded work.
+            for (let depth = 0; depth < 3; depth++) {
+                const next = decoded.replace(/&(?:#(?:x[\da-f]+|\d+)|[a-z][a-z\d]+);/gi, decodeEntity);
+                if (next === decoded) break;
+                decoded = next;
+            }
+            return decoded.replace(/[\p{L}\p{M}]/gu, 'x').replace(/\p{N}/gu, '0')
                 .replace(/[^\s\x20-\x7e]/gu, '•');
         }
 
