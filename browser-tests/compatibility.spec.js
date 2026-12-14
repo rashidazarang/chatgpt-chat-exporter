@@ -108,6 +108,42 @@ test('text-only Markdown still downloads a plain file', async ({ page }) => {
 });
 
 for (const format of ['markdown', 'html', 'pdf']) {
+    test(`${format}: widget meaning preserves choices, checklist state, and calculator sections`, async ({ page }) => {
+        const turns = `<div data-message-author-role="assistant"><div data-d-component="card"><h3>Calculator</h3>
+            <div data-d-component="box"><label data-d-component="label" id="visitors">Visitors</label>
+                <input data-d-component="input" type="number" aria-labelledby="visitors" value="100"></div>
+            <div data-d-component="grid"><div data-d-component="grid-item"><span data-d-component="caption">Revenue</span>
+                <h1 data-d-component="title"><strong>€</strong><strong>120.00</strong></h1></div></div></div>
+            <div data-d-component="card"><h3>Choose an album</h3>
+                <button data-d-component="pressable"><p>Exodus</p></button>
+                <button data-d-component="pressable" aria-pressed="true"><p>Kaya</p></button>
+                <button data-d-component="button">Next question</button></div>
+            <div data-d-component="card"><input data-d-component="input" type="checkbox" id="task"><label for="task">Read the notes</label></div></div>`;
+        const errors = await mount(page, { turns, strict: true });
+        const output = await page.evaluate(async format => {
+            document.querySelector('input[type="number"]').value = '240';
+            document.querySelector('input[type="checkbox"]').checked = true;
+            const result = await window.ChatExporterEngine.exportConversationFull({ format, scroll: false,
+                awaitStreaming: false, chatGptMetadata: false, notify: false, download: false, debugWidgets: true });
+            return { content: result.conversation.messages[0].content, report: result.widgetDebug.report };
+        }, format);
+        expect(output.content).toContain('Visitors — 240');
+        expect(output.content).toContain('Inputs');
+        expect(output.content).toContain('Results');
+        expect(output.content).toContain('€120.00');
+        expect(output.content).toContain('Options');
+        expect(output.content.replace(/<[^>]*>/g, '')).toContain('✓ Kaya');
+        expect(output.content).toContain('Action: Next question');
+        expect(output.content).toContain('[x] Read the notes');
+        expect(output.content).not.toContain('****');
+        expect(output.report).toContain('Calculator inputs and results');
+        if (format === 'markdown') expect(output.content).toContain('- ✓ Kaya');
+        else expect(output.content).toContain('<li>');
+        expect(errors).toEqual([]);
+    });
+}
+
+for (const format of ['markdown', 'html', 'pdf']) {
     test(`rendered widgets in a real ${format} download`, async ({ page }) => {
         const templates = await fs.readFile(path.join(root, 'test/fixtures/chatgpt-rendered-widgets.html'), 'utf8');
         const payload = format === 'markdown' ? conversation(2) : undefined;

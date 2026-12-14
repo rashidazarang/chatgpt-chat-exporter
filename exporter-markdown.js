@@ -986,7 +986,7 @@
                 const parser = new (getWindow(element.ownerDocument).DOMParser)();
                 const svg = parser.parseFromString(decodeURIComponent(source.slice(prefix[0].length)), 'image/svg+xml').documentElement;
                 if (svg.localName !== 'svg') return '';
-                return queryAll(svg, 'title, desc, text').map(node => normalizeWhitespace(node.textContent)).filter(Boolean).join(' · ');
+                return [...new Set(queryAll(svg, 'title, desc, text').map(node => normalizeWhitespace(node.textContent)).filter(Boolean))].join(' · ').slice(0, 2000);
             } catch (error) {
                 return '';
             }
@@ -999,7 +999,11 @@
                     return;
                 }
                 const tag = element.tagName.toLowerCase();
-                const alt = normalizeWhitespace(element.getAttribute('alt') || element.getAttribute('aria-label') || element.getAttribute('title') || svgImageLabel(element));
+                const graphicText = svgImageLabel(element);
+                const graphic = matches(element, 'img[data-d-component="svg"]');
+                const contextLabel = graphic ? normalizeWhitespace(element.closest(INTERFACE_ROOT_SELECTOR)
+                    ?.querySelector('h1, h2, h3, h4, h5, h6, [data-d-component="caption"]')?.textContent || '') : '';
+                const alt = normalizeWhitespace(element.getAttribute('alt') || element.getAttribute('aria-label') || element.getAttribute('title') || graphicText || contextLabel);
                 const label = tag === 'img' && alt ? `[Image: ${format === 'markdown' ? escapeMarkdownLinkText(sanitizeHtml(alt)) : alt}]` :
                     tag === 'img' ? '[Image]' :
                     tag === 'canvas' ? '[Canvas or chart]' :
@@ -1010,11 +1014,19 @@
                 const source = (tag === 'img' || tag === 'canvas') ? (mediaSources.get(element) || '') : '';
                 const imageAlt = alt || (tag === 'canvas' ? 'Canvas or chart' : 'Image');
 
-                const replacement = format === 'markdown' ?
+                let replacement = format === 'markdown' ?
                     (source ? `![${escapeMarkdownLinkText(imageAlt)}](${escapeMarkdownUrl(source)})` : label) :
                     addReplacement(replacements, source ?
                         `<img class="exported-media" src="${sanitizeHtml(source)}" alt="${sanitizeHtml(imageAlt)}">` :
                         `<span class="media-placeholder">${sanitizeHtml(label)}</span>`);
+                // Text within a graphic should remain available when images are
+                // disabled or a Markdown reader cannot render the image format.
+                if (graphic && graphicText && !element.closest('a, pre, code, figure')) {
+                    const description = format === 'markdown' ? addReplacement(replacements,
+                        graphicText.replace(/[!-\/:-@\[-`{-~]/g, '\\$&')) : sanitizeHtml(graphicText);
+                    replacement = format === 'markdown' ? `${replacement}\n\nGraphic text: ${description}\n\n` :
+                        replacement + addReplacement(replacements, `<p>Graphic text: ${description}</p>`);
+                }
                 replaceOutputNode(element, createTextNode(element, replacement), debugNodes);
             });
         }
@@ -1232,6 +1244,11 @@
             if (['script', 'style', 'button', 'svg'].includes(tag)) return '';
             if (tag === 'br') return '\n';
             if (matches(node, '[data-d-component="divider"]')) return '\n\n---\n\n';
+            if (matches(node, '[data-d-component="grid-item"], [data-d-component="carousel-item"]')) {
+                const content = serializeMarkdownChildren(node, context).trim();
+                // A card is one unit even when it contains several paragraphs.
+                return content ? `\n\n- ${content.replace(/\n/g, '\n  ')}\n\n` : '';
+            }
             if (matches(node, ':is([data-d-component="caption"], [data-d-component="label"], [data-d-component="card"], [data-d-component="box"], [data-d-component="grid-item"], [data-d-component="carousel-item"]):not([data-d-inline])')) {
                 const content = serializeMarkdownChildren(node, context).trim();
                 return content ? `\n\n${content}\n\n` : '';
@@ -1541,24 +1558,37 @@
                     }
                 }
                 for (const group of groups) {
+                    if (format === 'markdown' && group.length < 2) continue;
+                    let headers = ['Label', 'Value'];
+                    const previous = group[0].item.previousElementSibling;
+                    const headerCells = matches(previous, '[data-d-component="row"]') ? Array.from(previous.children) : [];
+                    if (headerCells.length === 2 && headerCells.every(cell => cell.matches('th, [role="columnheader"]') && normalizeWhitespace(cell.textContent))) {
+                        headers = headerCells.map(cell => normalizeWhitespace(cell.textContent));
+                        previous.remove();
+                    } else {
+                        const units = group.map(({ cells }) => {
+                            const text = normalizeWhitespace(cells[1].textContent);
+                            return /^([\p{Sc}])\s*[+-]?\d/u.exec(text)?.[1] || /\d\s*(%)$/.exec(text)?.[1] || '';
+                        });
+                        if (units[0] && units.every(unit => unit === units[0])) headers[1] = `Value (${units[0]})`;
+                    }
                     if (format !== 'markdown') {
                         widgetRules?.(container, 'Chart table with bars');
                         const rows = group.map(({ cells, bars }) => {
                             const [label, value] = cells.map(cell => sanitizeHtml(normalizeWhitespace(cell.textContent)));
                             return `<tr><th scope="row">${label}</th><td>${value}${widgetChartGraphic(bars)}</td></tr>`;
                         });
-                        const table = `<table class="widget-chart"><thead><tr><th scope="col">Label</th><th scope="col">Value</th></tr></thead><tbody>${rows.join('')}</tbody></table>`;
+                        const table = `<table class="widget-chart"><thead><tr>${headers.map(label => `<th scope="col">${sanitizeHtml(label)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table>`;
                         group[0].item.before(createTextNode(container, addReplacement(replacements, table)));
                         for (const { item } of group) item.remove();
                         continue;
                     }
-                    if (group.length < 2) continue;
                     widgetRules?.(container, 'Chart table');
                     const table = container.ownerDocument.createElement('table');
                     const header = table.createTHead().insertRow();
-                    for (const label of ['Label', 'Value']) {
+                    for (const label of headers) {
                         const cell = container.ownerDocument.createElement('th');
-                        cell.textContent = label;
+                        cell.textContent = escapeMarkdownLinkText(sanitizeHtml(label)).replace(/[\u0060*_]|~~/g, match => match.replace(/./g, '\\$&'));
                         header.append(cell);
                     }
                     const body = table.createTBody();
@@ -1575,10 +1605,183 @@
             }
         }
 
-        function prepareRenderedInterface(clone, liveInputs, format, replacements, widgetRules) {
+        function widgetInlineLabel(element) {
+            // Moving a block label into a paragraph must not keep block semantics.
+            queryAll(element, '[data-d-component="label"], [data-d-component="caption"]').forEach(label => {
+                label.setAttribute('data-d-inline', '');
+            });
+        }
+
+        function widgetSection(container, text) {
+            const paragraph = container.ownerDocument.createElement('p');
+            const strong = container.ownerDocument.createElement('strong');
+            strong.textContent = text;
+            paragraph.append(strong);
+            return paragraph;
+        }
+
+        function widgetPrefixContent(container, text) {
+            const first = Array.from(container.childNodes).find(node => node.nodeType === 1 || node.textContent.trim());
+            const block = first?.nodeType === 1 ? first.querySelector('p, h1, h2, h3, h4, h5, h6') || first : null;
+            (block || container).prepend(text);
+        }
+
+        function prepareWidgetMeaning(clone, widgetElements, widgetRules, debugNodes) {
+            widgetElements('[data-d-component="card"]').forEach(card => {
+                if (!card.closest('[data-d-component="grid-item"]')) return;
+                const children = Array.from(card.children);
+                const divider = children.find(child => child.matches('[data-d-component="divider"]'));
+                if (!divider || !children.slice(0, children.indexOf(divider)).some(child => /\p{Sc}\s*\d/u.test(child.textContent))) return;
+                const features = children.slice(children.indexOf(divider) + 1);
+                if (features.length < 2 || !features.every(child => child.matches('p'))) return;
+                const list = clone.ownerDocument.createElement('ul');
+                features[0].before(widgetSection(card, 'Features'), list);
+                for (const feature of features) {
+                    const item = clone.ownerDocument.createElement('li');
+                    item.append(...feature.childNodes);
+                    replaceOutputNode(feature, item, debugNodes);
+                    list.append(item);
+                }
+                widgetRules?.(card, 'Plan features as a list');
+            });
+            // Keep semantic icon labels before the UI cleanup removes their SVGs.
+            widgetElements('[data-d-component="icon"]').forEach(icon => {
+                const label = normalizeWhitespace(icon.getAttribute('aria-label') || icon.getAttribute('title') ||
+                    icon.querySelector('svg title')?.textContent || '');
+                const name = icon.getAttribute('data-icon') || icon.getAttribute('data-icon-name') || icon.getAttribute('data-d-name');
+                const symbol = /^(?:check|check-circle|checkmark)$/.test(name) ? '✓' : /^(?:x|x-circle|cross)$/.test(name) ? '✗' : '';
+                if (!label && !symbol) return;
+                const span = clone.ownerDocument.createElement('span');
+                span.textContent = `${label || symbol} `;
+                replaceOutputNode(icon, span, debugNodes);
+                widgetRules?.(span.parentElement, 'Accessible icon meaning as text');
+            });
+
+            // Inline source badges use a tiny favicon as decoration beside text.
+            queryAll(clone, 'span[data-d-inline][role="button"]').forEach(badge => {
+                if (badge.closest('pre, code') || !normalizeWhitespace(badge.textContent)) return;
+                let changed = false;
+                queryAll(badge, 'img').forEach(image => {
+                    const frame = image.parentElement;
+                    const width = image.style.width || frame?.style.width;
+                    const height = image.style.height || frame?.style.height;
+                    if (!/^\d+(?:\.\d+)?px$/.test(width) || !/^\d+(?:\.\d+)?px$/.test(height) ||
+                        parseFloat(width) > 24 || parseFloat(height) > 24 || normalizeWhitespace(image.alt)) return;
+                    image.remove();
+                    changed = true;
+                });
+                if (!changed) return;
+                const texts = queryAll(badge, '[data-d-component="text"][data-d-inline]');
+                texts.forEach((text, index) => {
+                    if (index && /^\+\d+$/.test(text.textContent.trim())) text.prepend(' ');
+                });
+                widgetRules?.(badge, 'Source badge as text');
+            });
+
+            // A linked label supplies the content of an otherwise empty control.
+            const controls = widgetElements('input[type="checkbox"], input[type="radio"], [role="checkbox"], [role="radio"], button[id]');
+            const checklists = new Map();
+            controls.forEach(control => {
+                if (control.matches('[role="radio"], input[type="radio"]')) return;
+                const label = control.id ? queryAll(clone, 'label[for]').find(item => item.htmlFor === control.id) : null;
+                if (!control.matches('[role="checkbox"], input[type="checkbox"]') && (!label || normalizeWhitespace(control.textContent))) return;
+                const card = control.closest('[data-d-component="card"]');
+                if (card) checklists.set(card, (checklists.get(card) || 0) + 1);
+            });
+            for (const [card, count] of checklists) {
+                queryAll(card, '[data-d-component="caption"]').forEach(caption => {
+                    const progress = /^(\d+)\s*\/\s*(\d+)$/.exec(caption.textContent.trim());
+                    if (progress && Number(progress[2]) === count && Number(progress[1]) <= count) caption.prepend('Completed: ');
+                });
+            }
+            controls.forEach(control => {
+                if (!clone.contains(control)) return;
+                const label = control.id ? queryAll(clone, 'label[for]').find(item => item.htmlFor === control.id) : null;
+                const isCheck = control.matches('[role="checkbox"], [role="radio"], input[type="checkbox"], input[type="radio"]');
+                if (!isCheck && (!label || normalizeWhitespace(control.textContent))) return;
+                const text = label || (normalizeWhitespace(control.textContent) ? control : null);
+                if (!text || control.querySelector('img, canvas')) return;
+                const item = clone.ownerDocument.createElement('li');
+                let state = control.getAttribute('aria-checked');
+                if (control.matches('input')) state = control.checked ? 'true' : 'false';
+                if (state === null && /^(?:checked|unchecked)$/.test(control.getAttribute('data-state'))) {
+                    state = control.getAttribute('data-state') === 'checked' ? 'true' : 'false';
+                }
+                item.append(state === 'true' ? '[x] ' : state === 'false' ? '[ ] ' : state === 'mixed' ? '(partially checked) ' : '');
+                item.append(...text.childNodes);
+                widgetInlineLabel(item);
+                const list = clone.ownerDocument.createElement('ul');
+                list.append(item);
+                widgetRules?.(control, 'Checklist item and known state');
+                replaceOutputNode(control, list, debugNodes);
+                if (label) label.remove();
+            });
+
+            // Group only sibling choices or grids wholly made of choice buttons.
+            const choiceButtons = widgetElements('button[data-d-component="pressable"], button[data-d-component="button"]')
+                .filter(button => normalizeWhitespace(button.textContent) && !button.querySelector('img, input'));
+            const groups = new Map();
+            for (const button of choiceButtons) {
+                const item = button.parentElement;
+                const grid = matches(item, '[data-d-component="grid-item"]') && item.children.length === 1 &&
+                    normalizeWhitespace(item.textContent) === normalizeWhitespace(button.textContent) ? item.parentElement : null;
+                const parent = matches(grid, '[data-d-component="grid"]') ? grid : item;
+                if (!groups.has(parent)) groups.set(parent, new Map());
+                const kind = button.getAttribute('data-d-component');
+                if (!groups.get(parent).has(kind)) groups.get(parent).set(kind, []);
+                groups.get(parent).get(kind).push(button);
+            }
+            for (const [parent, kinds] of groups) for (const [kind, buttons] of kinds) {
+                if (buttons.length < 2) continue;
+                const grid = matches(parent, '[data-d-component="grid"]');
+                const units = buttons.map(button => grid ? button.parentElement : button);
+                // Do not move captions or other content across a group of choices.
+                if (units.some((unit, index) => index && units[index - 1].nextElementSibling !== unit)) continue;
+                if (grid && units.length !== parent.children.length) continue;
+                const list = clone.ownerDocument.createElement('ul');
+                units[0].before(widgetSection(parent, kind === 'pressable' ? 'Options' : 'Actions'), list);
+                buttons.forEach((button, index) => {
+                    const item = clone.ownerDocument.createElement('li');
+                    item.append(...button.childNodes);
+                    while (item.firstChild?.nodeType === 3 && !item.firstChild.textContent.trim()) item.firstChild.remove();
+                    const status = (button.matches('[aria-pressed="true"], [aria-checked="true"], [aria-selected="true"]') ? '✓ ' : '') +
+                        (button.disabled || button.getAttribute('aria-disabled') === 'true' ? '(disabled) ' : '');
+                    if (status) widgetPrefixContent(item, status);
+                    // Choice identifiers are labels, not document sections.
+                    queryAll(item, 'h1, h2, h3, h4, h5, h6').forEach(heading => {
+                        const span = clone.ownerDocument.createElement('span');
+                        span.append(...heading.childNodes, ' ');
+                        heading.replaceWith(span);
+                    });
+                    widgetRules?.(button, 'Options as a list');
+                    replaceOutputNode(button, item, debugNodes);
+                    list.append(item);
+                    if (grid) units[index].remove();
+                });
+                // The converted options form one list, not two grid columns for
+                // the label and the list itself.
+                if (grid) parent.setAttribute('data-d-component', 'box');
+            }
+        }
+
+        function prepareRenderedInterface(clone, liveInputs, format, replacements, widgetRules, debugNodes) {
             const hiddenSelector = '[hidden], [aria-hidden="true"]';
-            const widgetElements = selector => queryAll(clone, selector)
+            const widgetElements = selector => [...(matches(clone, selector) ? [clone] : []), ...queryAll(clone, selector)]
                 .filter(element => element.closest(INTERFACE_ROOT_SELECTOR) && !element.closest(hiddenSelector));
+            // Add section labels only to calculators with an input region followed
+            // by a separate results grid. No values are calculated or inferred.
+            widgetElements('[data-d-component="card"]').forEach(card => {
+                const children = Array.from(card.children);
+                const input = children.find(child => child.matches('input, [data-d-component="slider"]') || child.querySelector(INTERFACE_INPUT_SELECTOR + ', [data-d-component="slider"]'));
+                const results = children.find(child => child.matches('[data-d-component="grid"]') &&
+                    !child.querySelector('input, button, [data-d-component="slider"]') &&
+                    queryAll(child, 'h1, h2, h3, h4, h5, h6').some(heading => /\d/.test(heading.textContent)) && children.indexOf(child) > children.indexOf(input));
+                if (!input || !results) return;
+                input.before(widgetSection(card, 'Inputs'));
+                results.before(widgetSection(card, 'Results'));
+                widgetRules?.(card, 'Calculator inputs and results');
+            });
+            prepareWidgetMeaning(clone, widgetElements, widgetRules, debugNodes);
             const textInputTypes = new Set(['text', 'search', 'number', 'email', 'tel', 'url', 'date', 'time',
                 'datetime-local', 'month', 'week', 'color']);
             widgetElements(INTERFACE_INPUT_SELECTOR).forEach(input => {
@@ -1592,7 +1795,18 @@
                 } else {
                     paragraph.textContent = liveInput.value;
                 }
-                input.replaceWith(paragraph);
+                const ids = (input.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
+                const labels = queryAll(clone, 'label').filter(label =>
+                    (label.id && ids.includes(label.id)) || (input.id && label.htmlFor === input.id));
+                const label = labels.length === 1 ? labels[0] : null;
+                const box = input.closest(INTERFACE_ROOT_SELECTOR);
+                if (label && label.closest(INTERFACE_ROOT_SELECTOR) === box &&
+                    !label.querySelector('input, button, a[href]') && normalizeWhitespace(label.textContent)) {
+                    paragraph.prepend(...label.childNodes, ' — ');
+                    widgetInlineLabel(paragraph);
+                    label.remove();
+                }
+                replaceOutputNode(input, paragraph, debugNodes);
             });
 
             widgetElements('[data-d-component="slider"]').forEach(slider => {
@@ -1605,11 +1819,23 @@
                 const max = thumbs[0].getAttribute('aria-valuemax');
                 const labelRow = slider.previousElementSibling;
                 // Many sliders print their current value next to the label.
-                const visibleValue = labelRow?.querySelector('label ~ p')?.textContent.trim();
+                const labelCells = matches(labelRow, '[data-d-component="row"]') ? widgetMetricCells(labelRow) : [];
+                const visibleValue = labelCells.length === 2 && labelCells[0].matches('label, p') &&
+                    (labelCells[0].matches('label') || labelCells[0].querySelector('label')) ? labelCells[1].textContent.trim() : '';
+                const numberValue = text => {
+                    const numeric = /^[^\d+-]*([+-]?\d+(?:,\d{3})*(?:\.\d+)?)[^\d]*$/.exec(text);
+                    return numeric ? Number(numeric[1].replace(/,/g, '')) : NaN;
+                };
                 const repeatsValue = values.length === 1 && visibleValue && (visibleValue === values[0] ||
-                    (/^[+-]?\d+(?:\.\d+)?\s*%$/.test(visibleValue) && parseFloat(visibleValue) === Number(values[0])));
+                    numberValue(visibleValue) === Number(values[0]));
                 const range = min !== null && max !== null ? `Range ${min} to ${max}` : '';
-                const marks = queryAll(slider, '[data-mark]').map(mark => normalizeWhitespace(mark.textContent)).filter(Boolean);
+                let marks = queryAll(slider, '[data-mark]').map(mark => normalizeWhitespace(mark.textContent)).filter(Boolean);
+                // Some slider implementations render tick labels without a mark
+                // attribute. Keep their visible leaf text rather than discarding it.
+                if (!marks.length) marks = queryAll(slider, '*').filter(mark => !mark.children.length &&
+                    !mark.closest('[role="slider"], svg, script, style, button, [hidden], [aria-hidden="true"]'))
+                    .map(mark => normalizeWhitespace(mark.textContent)).filter(Boolean);
+                marks = [...new Set(marks)];
                 paragraph.textContent = [repeatsValue ? '' : values.join(' to '), range, ...marks].filter(Boolean).join(' · ');
                 slider.replaceWith(paragraph);
             });
@@ -1620,21 +1846,31 @@
                 widgetRules?.(button, 'Button label and selection as text');
                 const wrapper = clone.ownerDocument.createElement('div');
                 wrapper.setAttribute('data-d-component', 'box');
-                if (button.matches('[aria-pressed="true"], [aria-checked="true"], [aria-selected="true"]')) {
-                    wrapper.append('✓ ');
-                }
+                const prefix = (button.matches('[data-d-component="button"]') ? 'Action: ' : '') +
+                    (button.disabled || button.getAttribute('aria-disabled') === 'true' ? '(disabled) ' : '') +
+                    (button.matches('[aria-pressed="true"], [aria-checked="true"], [aria-selected="true"]') ? '✓ ' : '');
                 wrapper.append(...button.childNodes);
-                button.replaceWith(wrapper);
+                if (prefix) widgetPrefixContent(wrapper, prefix);
+                replaceOutputNode(button, wrapper, debugNodes);
             });
 
-            widgetElements('[data-d-component="text"] strong + strong').reverse().forEach(strong => {
+            widgetElements('strong + strong').reverse().forEach(strong => {
                 if (strong.previousSibling !== strong.previousElementSibling) return;
                 strong.previousElementSibling.append(...strong.childNodes);
                 strong.remove();
             });
 
+            widgetElements('h1, h2, h3, h4, h5, h6').forEach(heading => {
+                // Large figures with short units are typography, not sections.
+                if (!/^\s*[^\p{L}\d]*\d[\d,.]*(?:\s*[-–—]\s*[^\p{L}\d]*\d[\d,.]*)?(?:\s*(?:[%×x]|[kmbt]|[a-z]{1,6}))?\+?\s*$/iu.test(heading.textContent) ||
+                    !heading.closest('[data-d-component="grid-item"]')) return;
+                const paragraph = clone.ownerDocument.createElement('p');
+                paragraph.append(...heading.childNodes);
+                replaceOutputNode(heading, paragraph, debugNodes);
+                widgetRules?.(paragraph, 'Metric value as text');
+            });
+
             const containers = widgetElements(INTERFACE_ROOT_SELECTOR);
-            if (matches(clone, INTERFACE_ROOT_SELECTOR)) containers.unshift(clone);
             prepareWidgetChartTables(containers, format, replacements, widgetRules);
             widgetElements('[data-d-component="row"]').forEach(row => {
                 const cells = widgetMetricCells(row);
@@ -1643,7 +1879,8 @@
                     const paragraph = clone.ownerDocument.createElement('p');
                     paragraph.append(...cells[0].childNodes);
                     paragraph.append(' — ', ...cells[1].childNodes);
-                    row.replaceWith(paragraph);
+                    widgetInlineLabel(paragraph);
+                    replaceOutputNode(row, paragraph, debugNodes);
                 }
             });
         }
@@ -1692,7 +1929,7 @@
             // Cards implemented as buttons disappear with the rest of the UI if
             // they are not converted first (issue #32).
             processCards(clone, format, replacements, debugNodes);
-            if (liveInputs) prepareRenderedInterface(clone, liveInputs, format, replacements, recordRule);
+            if (liveInputs) prepareRenderedInterface(clone, liveInputs, format, replacements, recordRule, debugNodes);
             removeUiElements(clone);
             if (options.stripMessageMetadata) {
                 queryAll(clone, MESSAGE_TIMESTAMP_SELECTOR).forEach(element => element.remove());
@@ -1950,12 +2187,24 @@
                         attributes.push(' data-d-component="unknown"');
                         continue;
                     }
-                    if (/^(?:assistant|user|card|box|grid|grid-item|row|col|text|caption|title|image|svg|carousel|carousel-item|slider|input|label|button|pressable|divider|icon|spacer|center|start|end|left|right|default|transparent|normal|medium|semibold|bold|xs|sm|md|lg|xl|2xl|list|listitem|number|range|text)$/.test(value)) {
+                    if (/^(?:assistant|user|card|box|grid|grid-item|row|col|text|caption|title|image|svg|carousel|carousel-item|slider|input|label|button|pressable|divider|icon|spacer|center|start|end|left|right|default|transparent|normal|medium|semibold|bold|xs|sm|md|lg|xl|2xl|list|listitem|number|range|text|checkbox|radio|group|radiogroup|columnheader|rowheader)$/.test(value)) {
                         attributes.push(` ${key}="${value}"`);
                     }
                 }
-                for (const key of ['hidden', 'data-d-inline', 'data-d-image-frame', 'data-d-auto-spacing', 'data-d-has-width', 'data-d-has-height']) {
+                for (const key of ['hidden', 'disabled', 'data-mark', 'data-d-inline', 'data-d-image-frame', 'data-d-auto-spacing', 'data-d-has-width', 'data-d-has-height']) {
                     if (node.hasAttribute(key)) attributes.push(` ${key}`);
+                }
+                if (tag === 'input' && node.checked) attributes.push(' checked');
+                for (const key of ['aria-checked', 'aria-pressed', 'aria-selected', 'aria-disabled']) {
+                    const value = node.getAttribute(key);
+                    if (/^(?:true|false|mixed)$/.test(value)) attributes.push(` ${key}="${value}"`);
+                }
+                for (const key of ['aria-label', 'aria-valuetext', 'title']) {
+                    if (node.hasAttribute(key)) attributes.push(` ${key}="${sanitizeHtml(redactWidgetText(node.getAttribute(key)).slice(0, 200))}"`);
+                }
+                for (const key of ['data-state', 'data-icon', 'data-icon-name', 'data-d-name']) {
+                    const value = node.getAttribute(key);
+                    if (/^(?:checked|unchecked|indeterminate|on|off|check|check-circle|checkmark|x|x-circle|cross)$/.test(value)) attributes.push(` ${key}="${value}"`);
                 }
                 if (node.getAttribute('aria-hidden') === 'true') attributes.push(' aria-hidden="true"');
                 for (const key of ['id', 'for', 'aria-labelledby', 'data-message-id', 'data-message-uuid',
@@ -1971,8 +2220,10 @@
                 if (node.hasAttribute('alt')) attributes.push(` alt="${sanitizeHtml(redactWidgetText(node.getAttribute('alt')).slice(0, 200))}"`);
                 if (tag === 'img') {
                     const source = node.getAttribute('src') || '';
+                    const graphicText = redactWidgetText(svgImageLabel(node));
                     const placeholder = node.getAttribute('data-d-component') === 'svg' || WIDGET_SVG_PREFIX.test(source)
-                        ? 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><rect width="64" height="32" fill="#aaa"/></svg>')
+                        ? 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32">' +
+                            (graphicText ? `<desc>${sanitizeHtml(graphicText)}</desc>` : '') + '<rect width="64" height="32" fill="#aaa"/></svg>')
                         : /^https?:\/\//i.test(source) ? 'https://example.invalid/widget-image.png'
                             : 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
                     attributes.push(` src="${sanitizeHtml(placeholder)}"`);

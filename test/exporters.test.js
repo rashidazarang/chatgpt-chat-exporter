@@ -1720,9 +1720,9 @@ const renderedWidgetCases = {
     'listening-passes': ['Free €0', 'Introduction to dub', 'Early singles', 'Recording credits',
         'Album €3.50 Per listening session', 'Album listening notes', 'Track commentary', 'Session photographs',
         'Collector €6.50 Per listening session', 'Complete listening notes', 'Nyabinghi drumming', 'Rare session photographs'],
-    'listening-calculator': ['Marley listening-room attendance calculator', 'Annual visitors 48000',
+    'listening-calculator': ['Marley listening-room attendance calculator', 'Annual visitors — 48000',
         'Listening-room participation — 4.0%', 'Range 0.5 to 12', '0.5% · 6% · 12%',
-        'Ticket price (€) 3.50', 'Share for the music archive — 40%', 'Range 0 to 80',
+        'Ticket price (€) — 3.50', 'Share for the music archive — 40%', 'Range 0 to 80',
         'Venue fees — 20%', 'Range 0 to 30', 'Expected listeners 1,920', 'Gross ticket revenue €6,720',
         'Listening-room proceeds €3,226', 'Annualized event proceeds €38,707', 'Illustrative figures for a Bob Marley exhibition.'],
     'musical-roots': ["The roots of Bob Marley's music", 'Ska · Nyabinghi drumming · Bob Marley and the Wailers · Jamaica · United Kingdom · Worldwide audiences'],
@@ -1825,7 +1825,7 @@ for (const [id, expected] of Object.entries(renderedWidgetCases)) {
         }
         const markdownText = markdown.replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
             .replace(/^\| (.*?) \| (.*?) \|$/gm, '$1 — $2')
-            .replace(/^[#]+ |^---$/gm, '').replace(/\*\*/g, '').replace(/\s+/g, ' ').trim();
+            .replace(/^[ \t]*[#]+ |^[ \t]*---$|^[ \t]*- /gm, '').replace(/\*\*/g, '').replace(/\s+/g, ' ').trim();
         assertTextInOrder(markdownText, expected, 'Markdown');
 
         const htmlExport = await engine.extractConversationFull({ ...options, format: 'html', chatGptMetadata: false });
@@ -1852,8 +1852,8 @@ for (const [id, expected] of Object.entries(renderedWidgetCases)) {
         if (id === 'listening-calculator') {
             assert.doesNotMatch(markdown, /40000|value unavailable|Internal fixture value/i);
             assert.doesNotMatch(htmlExport.messages[1].content, /Internal fixture value/);
-            assert.match(markdown, /Annual visitors\n\n48000/);
-            assert.match(markdown, /\n\n---\n\nExpected listeners/);
+            assert.match(markdown, /Annual visitors — 48000/);
+            assert.match(markdown, /\n\n---\n\n\*\*Results\*\*\n\n- Expected listeners/);
         }
     });
 }
