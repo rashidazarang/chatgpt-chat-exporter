@@ -2426,8 +2426,30 @@
             return redacted + redactWidgetText(content.slice(last, 12000));
         }
 
-        function captureWidgetDebug(entries, messageElement, provider, key, id, refresh = false) {
+        function unredactedWidgetMarkup(root) {
+            const clone = root.cloneNode(true);
+            const controls = 'input, textarea, option';
+            const originals = [root, ...queryAll(root, controls)];
+            const copies = [clone, ...queryAll(clone, controls)];
+            originals.forEach((element, index) => {
+                const copy = copies[index];
+                if (matches(element, 'input[type="checkbox"], input[type="radio"]')) {
+                    copy.toggleAttribute('checked', element.checked);
+                } else if (matches(element, 'input:not([type="file"]):not([type="password"])')) {
+                    copy.setAttribute('value', element.value);
+                } else if (matches(element, 'textarea')) {
+                    copy.textContent = element.value;
+                } else if (matches(element, 'option')) {
+                    copy.toggleAttribute('selected', element.selected);
+                }
+            });
+            return clone.outerHTML;
+        }
+
+        function captureWidgetDebug(state, messageElement, provider, key, id, refresh = false) {
+            const entries = state.widgetDebugEntries;
             if (!entries || identifySender(messageElement, 1, provider).sender === 'You') return;
+            const redacted = state.redactWidgetDebug !== false;
             const previous = entries.get(key);
             if (previous && !refresh) return;
             const scope = messageScope(messageElement, provider);
@@ -2444,15 +2466,19 @@
                 while (parent && scope.contains(parent) && !candidates.has(parent)) parent = parent.parentElement;
                 if (candidates.has(parent)) continue;
                 const components = new Set([node, ...queryAll(node, WIDGET_DEBUG_SELECTOR)].filter(child => !child.closest('[hidden], [aria-hidden="true"]'))
-                    .map(child => child.getAttribute('data-d-component')).map(name => WIDGET_COMPONENT_NAMES.test(name) ? name : 'unknown'));
+                    .map(child => child.getAttribute('data-d-component'))
+                    .map(name => redacted && !WIDGET_COMPONENT_NAMES.test(name) ? 'unknown' : name));
                 const prefix = `debug-${number}-${widgets.size + 1}`;
-                widgets.set(node, { components: [...components], markup: widgetReproMarkup(node, prefix, true), rules: new Set() });
+                const markup = redacted ? widgetReproMarkup(node, prefix, true) : unredactedWidgetMarkup(node);
+                widgets.set(node, { components: [...components], markup, rules: new Set() });
             }
             if (widgets.size) entries.set(key, { id, widgets, number });
         }
 
-        function attachWidgetDebug(conversation, format, entries, storedEntries = [], exportedEntries) {
+        function attachWidgetDebug(conversation, format, { widgetDebugEntries: entries, redactWidgetDebug }, storedEntries = [], exportedEntries) {
             if (!entries) return;
+            conversation.widgetDebugRedacted = redactWidgetDebug !== false;
+            const outputFor = output => conversation.widgetDebugRedacted ? redactWidgetOutput(output, format) : output;
             const idOf = entry => String(entry.message.id || entry.nodeId);
             const stored = new Map(storedEntries.map((entry, index) => [idOf(entry), { entry, index }]));
             const exported = new Map(Array.from(exportedEntries || [], ([message, entry]) => [idOf(entry), message]));
@@ -2465,13 +2491,13 @@
                 return {
                     branchPosition: record ? record.index + 1 : undefined,
                     messageNumber: displayed ? displayed.index + 1 : undefined,
-                    source: parsed?.evidence ? widgetReproSource(parsed.nodes) : '',
-                    turnOutput: displayed ? redactWidgetOutput(displayed.content, format) : undefined,
+                    source: parsed?.evidence ? (conversation.widgetDebugRedacted ? widgetReproSource(parsed.nodes) : source) : '',
+                    turnOutput: displayed ? outputFor(displayed.content) : undefined,
                     widgets: [...widgets.values()].map(({ components, markup, content, rules }) => {
                         if (components.includes('grid') && content?.includes('class="widget-grid"')) rules.add('Grid layout');
                         if (components.includes('carousel') && content?.includes('class="widget-grid-item')) rules.add('Carousel slides as cards');
                         return { components, markup, rules: [...rules],
-                            output: displayed && message && content !== undefined ? redactWidgetOutput(content, format) : undefined };
+                            output: displayed && message && content !== undefined ? outputFor(content) : undefined };
                     })
                 };
             }).sort((a, b) => (a.branchPosition ?? a.messageNumber ?? Infinity) - (b.branchPosition ?? b.messageNumber ?? Infinity));
@@ -2514,7 +2540,7 @@
             const contentRoot = selectContentRoot(messageElement, provider);
             const details = interfaceId ? {} : null;
             if (details && !hasRenderedInterface(contentRoot)) return false;
-            if (state.widgetDebugEntries?.has(key)) captureWidgetDebug(state.widgetDebugEntries, messageElement, provider, key, interfaceId, true);
+            if (state.widgetDebugEntries?.has(key)) captureWidgetDebug(state, messageElement, provider, key, interfaceId, true);
             const debugTurn = state.widgetDebugEntries?.get(key);
             const content = serializeMessageContent(contentRoot, format, {
                 stripMessageMetadata: true, imageBudget: state.imageBudget, details, debugWidgets: debugTurn?.widgets
@@ -4625,7 +4651,11 @@
                         ...issue, branchPosition: index + 1, messageNumber,
                         metadataKeys, hasFallback: Boolean(dilFallbackMarkdown(stored)), sourceLength: source.length,
                         hasInterfaceSource: Boolean(parsed?.evidence),
-                        reproSource: parsed?.evidence ? widgetReproSource(parsed.nodes) : ''
+                        reproSource: parsed?.evidence ? widgetReproSource(parsed.nodes) : '',
+                        ...(options.widgetDebugEntries && options.redactWidgetDebug === false ? {
+                            debugSource: parsed?.evidence ? source : '',
+                            debugTurnOutput: messageNumber ? messages[messageNumber - 1]?.content : undefined
+                        } : {})
                     }];
                 });
                 conversation.widgetScanStatus = options.widgetScanStatus;
@@ -4646,7 +4676,7 @@
                 }
             }
 
-            attachWidgetDebug(conversation, format, options.widgetDebugEntries, entries, exportedEntries);
+            attachWidgetDebug(conversation, format, options, entries, exportedEntries);
             return conversation;
         }
 
@@ -4832,10 +4862,11 @@
             const provider = providerFor(options.provider, doc);
             const format = options.format || 'markdown';
             const state = { seen: new Set(), messages: [], container: null, imageBudget: createImageBudget(options),
-                widgetDebugEntries: options.debugWidgets === true && provider.id === 'chatgpt' ? new Map() : null };
+                widgetDebugEntries: options.debugWidgets === true && provider.id === 'chatgpt' ? new Map() : null,
+                redactWidgetDebug: options.redactWidgetDebug };
 
             findMessages(doc, provider).forEach(messageElement => {
-                if (state.widgetDebugEntries) captureWidgetDebug(state.widgetDebugEntries, messageElement, provider, messageKey(messageElement, provider));
+                if (state.widgetDebugEntries) captureWidgetDebug(state, messageElement, provider, messageKey(messageElement, provider));
                 captureMessage(state, messageElement, provider, format);
             });
 
@@ -4847,7 +4878,7 @@
             });
 
             const conversation = buildConversation(doc, provider, options, state.messages);
-            attachWidgetDebug(conversation, format, state.widgetDebugEntries);
+            attachWidgetDebug(conversation, format, state);
             return conversation;
         }
 
@@ -5157,6 +5188,7 @@
 
             const state = { seen: new Set(), messages: [], container, lines: 0, imageBudget: options.imageBudget,
                 widgetDebugEntries: options.widgetDebugEntries,
+                redactWidgetDebug: options.redactWidgetDebug,
                 renderedInterfaces: options.interfacePayload ? new Map() : null };
             const seenKeys = new Set();
             // Turns that were on screen but had nothing to serialize yet. They are
@@ -5195,7 +5227,7 @@
                 let waiting = 0;
                 candidates.forEach(messageElement => {
                     const interfaceId = state.renderedInterfaces ? renderedInterfaceMessageId(messageElement, provider, options.assistantIds) : '';
-                    if (state.widgetDebugEntries) captureWidgetDebug(state.widgetDebugEntries, messageElement, provider,
+                    if (state.widgetDebugEntries) captureWidgetDebug(state, messageElement, provider,
                         messageKey(messageElement, provider, state.container), interfaceId);
                     if (state.renderedInterfaces) {
                         const scope = messageScope(messageElement, provider);
@@ -5706,7 +5738,9 @@
                         missingWidgetSnapshots.set(id, {
                             reason, markup: turn?.markup || unmatched?.markup, trace,
                             waitedForWidget: waitedForWidgets.has(id),
-                            reproMarkup: scope ? widgetReproMarkup(scope, `turn-${missingWidgetSnapshots.size + 1}`) : ''
+                            reproMarkup: scope ? widgetReproMarkup(scope, `turn-${missingWidgetSnapshots.size + 1}`) : '',
+                            ...(scope && state.widgetDebugEntries && state.redactWidgetDebug === false ?
+                                { debugMarkup: unredactedWidgetMarkup(scope) } : {})
                         });
                     }
                     const conversation = await renderConversationFromPayload(options.interfacePayload, doc, provider, {
@@ -5794,7 +5828,7 @@
             if (!conversation.complete) {
                 console.warn(`[Chat Exporter] Export may be incomplete: ${conversation.messages.length} messages captured, ${missed} turn(s) never finished rendering${sweptInTime ? '' : ', and the sweep ran out of time'}. Keep the tab in the foreground and try again.`);
             }
-            attachWidgetDebug(conversation, format, state.widgetDebugEntries);
+            attachWidgetDebug(conversation, format, state);
             return conversation;
         }
 
@@ -6051,8 +6085,15 @@
             ].join('\n');
         }
 
-        function missingWidgetExamples(conversation) {
+        function missingWidgetExamples(conversation, unredacted = false) {
             return (conversation.missingWidgetSnapshots || []).flatMap(issue => {
+                if (unredacted) {
+                    const blocks = [
+                        ['Captured DOM', issue.debugMarkup], ['Stored widget source', issue.debugSource],
+                        ['Full exported turn', issue.debugTurnOutput]
+                    ].filter(([, content]) => content).map(([label, content]) => `<h3>${label}</h3><pre>${sanitizeHtml(content)}</pre>`);
+                    return blocks.length ? [`<section><h2>Stored branch position ${issue.branchPosition}</h2>${blocks.join('')}</section>`] : [];
+                }
                 const dom = issue.reproMarkup ? `<h3>Captured DOM</h3>${issue.reproMarkup}` : '';
                 const source = issue.reproSource ? `<h3>Stored widget source</h3><pre>${sanitizeHtml(issue.reproSource)}</pre>` : '';
                 return dom || source ? [`<section><h2>Stored branch position ${issue.branchPosition}</h2>${dom}${source}</section>`] : [];
@@ -6074,6 +6115,7 @@
         }
 
         function widgetDebugArtifacts(conversation, format) {
+            const unredacted = conversation.widgetDebugRedacted === false;
             const missing = widgetDiagnosticReport(conversation, format);
             const turns = conversation.widgetDebug.map(({ branchPosition, messageNumber, widgets, source, turnOutput }, index) => {
                 const label = branchPosition ? `Stored branch position ${branchPosition}` :
@@ -6088,11 +6130,12 @@
             };
             const report = [
                 `Chat Exporter ${conversation.version} · ChatGPT · ${format} · widget debug`,
+                `Fixture redaction: ${unredacted ? 'disabled · contains private content' : 'enabled'}`,
                 `Export status: ${conversation.complete === false ? 'incomplete' : 'complete'}`,
                 `Widgets observed: ${count} in ${turns.length} turn(s)`,
                 ...turns.flatMap(({ label, widgets }) => [label, ...widgets.map((widget, index) => `- ${describeWidget(widget, index)}`)]),
                 ...(missing ? ['', missing] : []),
-                '', 'The redacted HTML fixture shows each observed widget alongside its export output.'
+                '', 'The HTML fixture shows each observed widget alongside its export output.'
             ].join('\n');
             const preview = (label, content) => `<div><h4>${label}</h4><pre>${sanitizeHtml(content || '(empty)')}</pre></div>`;
             const sections = turns.map(({ label, widgets, source, turnOutput }) => `<section><h2>${label}</h2>` +
@@ -6106,8 +6149,10 @@
                 '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">',
                 '<style>body{margin:2rem auto;padding:0 1rem;max-width:90rem;font:16px/1.5 system-ui}.comparison{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}pre{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid #9996;padding:.75rem}section{margin-block:2rem}@media(max-width:700px){.comparison{grid-template-columns:1fr}}</style>',
                 '<h1>Chat Exporter widget debug</h1>',
-                '<p>Widget output comes from the same serialization pass as the export. Text and media are redacted. Large sections may be truncated.</p>',
-                `<pre>${sanitizeHtml(report)}</pre>`, ...sections, ...missingWidgetExamples(conversation), '</html>'
+                '<p>Widget output comes from the same serialization pass as the export. ' + (unredacted
+                    ? '<strong>This private fixture contains original conversation content, identifiers, and media URLs.</strong>'
+                    : 'Text and media are redacted. Large sections may be truncated.') + '</p>',
+                `<pre>${sanitizeHtml(report)}</pre>`, ...sections, ...missingWidgetExamples(conversation, unredacted), '</html>'
             ].join('\n') };
         }
 
@@ -6576,7 +6621,7 @@
             }
         }
 
-        function showWidgetDiagnostic(doc, report, notice, fixture, debug = false) {
+        function showWidgetDiagnostic(doc, report, notice, fixture, { debug = false, unredacted = false } = {}) {
             const dialog = doc.createElement('dialog');
             if (typeof dialog.showModal !== 'function') return false;
             dialog.setAttribute('data-chat-exporter-ui', '');
@@ -6611,10 +6656,11 @@
             const status = doc.createElement('span');
             status.setAttribute('role', 'status');
             const download = doc.createElement('button');
-            download.textContent = 'Download redacted HTML fixture';
+            download.textContent = unredacted ? 'Download unredacted HTML fixture' : 'Download redacted HTML fixture';
             download.style.cssText = close.style.cssText;
-            download.addEventListener('click', () => downloadFile(doc, fixture,
-                debug ? 'chat-exporter-widget-debug.html' : 'chat-exporter-widget-fixture.html', 'text/html;charset=utf-8'));
+            const filename = unredacted ? 'chat-exporter-widget-debug-private.html' :
+                debug ? 'chat-exporter-widget-debug.html' : 'chat-exporter-widget-fixture.html';
+            download.addEventListener('click', () => downloadFile(doc, fixture, filename, 'text/html;charset=utf-8'));
             copy.addEventListener('click', async () => {
                 try {
                     await doc.defaultView.navigator.clipboard.writeText(report);
@@ -6677,9 +6723,11 @@
             // where the reader will see it.
             const widgetDebug = conversation.widgetDebug ? widgetDebugArtifacts(conversation, format) : null;
             if (widgetDebug && options.notify !== false) {
+                const unredacted = conversation.widgetDebugRedacted === false;
                 const notice = (conversation.complete === false ? `${incompleteNotice(conversation)} ` : '') +
-                    'Download the redacted fixture to compare widget source and export previews.';
-                if (!showWidgetDiagnostic(doc, widgetDebug.report, notice, widgetDebug.fixture, true)) {
+                    (unredacted ? 'The unredacted fixture contains private conversation content, identifiers, and media URLs.' :
+                        'Download the redacted fixture to compare widget source and export output.');
+                if (!showWidgetDiagnostic(doc, widgetDebug.report, notice, widgetDebug.fixture, { debug: true, unredacted })) {
                     console.info(widgetDebug.report);
                 }
             } else if (conversation.complete === false && options.notify !== false) {

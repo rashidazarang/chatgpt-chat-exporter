@@ -318,13 +318,15 @@ for (const format of ['markdown', 'html', 'pdf']) {
         const errors = await mount(page, { turns, payload, strict: true });
         const result = await page.evaluate(async format => {
             const options = { format, scroll: false, awaitStreaming: false, download: false };
-            const ordinary = await window.ChatExporterEngine.exportConversationFull({ ...options, notify: false });
+            document.querySelector('input[data-d-component="input"]').value = '1980';
+            const ordinary = await window.ChatExporterEngine.exportConversationFull({ ...options, notify: false, redactWidgetDebug: false });
             const debug = await window.ChatExporterEngine.exportConversationFull({ ...options, debugWidgets: true });
             return {
                 complete: debug.conversation.complete,
                 sameExport: ordinary.content === debug.content,
                 hasOrdinaryReport: Boolean(ordinary.widgetDebug),
-                debugReport: debug.widgetDebug.report
+                debugReport: debug.widgetDebug.report,
+                content: debug.content
             };
         }, format);
         expect(result.complete).toBe(true);
@@ -364,7 +366,34 @@ for (const format of ['markdown', 'html', 'pdf']) {
             expect(outputs[1]).toBe('&lt;img class=&quot;exported-media&quot;&gt;');
             expect(outputs[2]).toContain('&lt;p&gt;xxxxxxxx xxxxxxx&lt;/p&gt;');
         }
-        expect(fixture).not.toMatch(/Marley|Exodus|Uprising|Babylon|private\.example|1977|private-marley-layout/);
+        expect(fixture).not.toMatch(/Marley|Exodus|Uprising|Babylon|private\.example|1977|1980|private-marley-layout/);
+
+        await dialog.getByRole('button', { name: 'Close' }).click();
+        const unredacted = await page.evaluate(async format => {
+            const result = await window.ChatExporterEngine.exportConversationFull({
+                format, scroll: false, awaitStreaming: false, download: false, debugWidgets: true, redactWidgetDebug: false
+            });
+            return { content: result.content, report: result.widgetDebug.report };
+        }, format);
+        expect(unredacted.content).toBe(result.content);
+        expect(unredacted.report).toContain('Fixture redaction: disabled');
+        expect(unredacted.report).toContain('private-marley-layout');
+        await expect(dialog.getByText('The unredacted fixture contains private conversation content, identifiers, and media URLs.')).toBeVisible();
+        const savingUnredacted = page.waitForEvent('download');
+        await dialog.getByRole('button', { name: 'Download unredacted HTML fixture' }).click();
+        const unredactedDownload = await savingUnredacted;
+        expect(unredactedDownload.suggestedFilename()).toBe('chat-exporter-widget-debug-private.html');
+        const unredactedFixture = await downloadedText(unredactedDownload);
+        expect(unredactedFixture).toContain('Exodus listening room');
+        expect(unredactedFixture).toContain('value=&quot;1980&quot;');
+        expect(unredactedFixture).toContain('Uprising archive');
+        expect(unredactedFixture).toContain(png);
+        if (format === 'markdown') expect(unredactedFixture).toContain('https://private.example/art.png');
+
+        await page.route('**/export.html', route => route.fulfill({ contentType: 'text/html', body: unredactedFixture }));
+        await page.goto('https://chatgpt.com/export.html');
+        await expect(page.locator('.comparison pre').nth(1)).toContainText('1980');
+        await expect(page.locator('img, script')).toHaveCount(0);
         expect(errors).toEqual([]);
     });
 }
@@ -601,6 +630,20 @@ test('signed-in Markdown downloads include images from off-screen widgets missin
     expect(fixture).not.toContain('Private notes');
     await dialog.getByRole('button', { name: 'Close' }).click();
     await expect(dialog).toHaveCount(0);
+
+    const privateDebug = await page.evaluate(async () => {
+        const result = await window.ChatExporterEngine.exportConversationFull({
+            format: 'markdown', scroll: false, awaitStreaming: false, download: false, notify: false,
+            debugWidgets: true, redactWidgetDebug: false
+        });
+        return result.widgetDebug;
+    });
+    expect(privateDebug.report).toContain('Missing widget snapshots: 2');
+    expect(privateDebug.report).not.toContain('https://private.example/notes.png');
+    const privateMissing = privateDebug.fixture.match(/<section><h2>Stored branch position 6<\/h2>(.*?)<\/section>/s)[1];
+    expect(privateMissing).toContain('<h3>Captured DOM</h3><pre>&lt;div');
+    expect(privateMissing).toContain('https://private.example/notes.png');
+    expect(privateMissing).toContain('<h3>Full exported turn</h3>');
 
     delete payload.mapping.n1.message.metadata.model_dil_v2;
     payload.mapping.n1.message.content.parts = storedParts;

@@ -24,7 +24,9 @@ function runner(provider, format) {
     const INCLUDE_REASONING = true;${provider === 'chatgpt' ? `
 
     // Set to true to compare captured ChatGPT widgets with their export output.
-    const DEBUG_WIDGETS = false;` : ''}
+    const DEBUG_WIDGETS = false;
+    // Set to false only for private inspection of original widget content.
+    const REDACT_WIDGET_DEBUG = true;` : ''}
 
 ${indent(engineSource, 4)}
 
@@ -37,7 +39,7 @@ ${indent(progressOverlaySource, 4)}
     globalThis.ChatExporterEngine.exportConversationFull({
         provider: '${provider}',
         format: '${format}',
-        includeReasoning: INCLUDE_REASONING,${provider === 'chatgpt' ? '\n        debugWidgets: DEBUG_WIDGETS,' : ''}
+        includeReasoning: INCLUDE_REASONING,${provider === 'chatgpt' ? '\n        debugWidgets: DEBUG_WIDGETS,\n        redactWidgetDebug: REDACT_WIDGET_DEBUG,' : ''}
         onProgress: progress.onProgress
     }).catch(error => {
         progress.destroy();

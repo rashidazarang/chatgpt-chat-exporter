@@ -414,6 +414,8 @@ When pasting a ChatGPT console exporter, set `DEBUG_WIDGETS` to `true` near the 
 
 The debug dialog opens even when export succeeds. Download its redacted HTML fixture to compare each observed ChatGPT widget's DOM with the output produced during the export. The fixture includes the full exported turn for context when the exporter used stored content or a widget had no separate output. Media and text are redacted, and unknown component names appear as `unknown`.
 
+For private comparisons, set `REDACT_WIDGET_DEBUG` to `false` with `DEBUG_WIDGETS` enabled, or pass `redactWidgetDebug: false` alongside `debugWidgets: true`. The unredacted fixture can contain conversation text, control values, identifiers, and media URLs. Keep it private and use the redacted fixture for bug reports.
+
 ---
 
 ## 🚀 Version History
