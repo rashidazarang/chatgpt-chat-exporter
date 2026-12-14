@@ -4339,11 +4339,13 @@
         function payloadMessageToExport(entry, assistantName, format, doc, options = {}) {
             const message = payloadRenderableMessage(entry.message);
             const isUser = payloadMessageRole(message) === 'user';
-            const source = payloadContentText(message.content);
+            const source = options.preferInterfaceSource
+                ? payloadContentText(entry.message.content)
+                : payloadContentText(message.content);
             // An interface reply with no stored fallback is converted from its
             // source (issue #47). A prompt is the reader's own text, and a Deep
             // Research report is a document; neither is ever rewritten.
-            const isInterfaceCandidate = !isUser && !fallbackMessages.has(message) &&
+            const isInterfaceCandidate = !isUser && (options.preferInterfaceSource || !fallbackMessages.has(message)) &&
                 entry.message?.author?.role === 'assistant' && !isAsyncPayloadResult(entry.message);
             const readable = isInterfaceCandidate ? renderDilSource(source) : source;
             const text = resolvePayloadCitations(readable, message, format);
@@ -4514,7 +4516,13 @@
             const imageBudget = options.imageBudget;
             const rendered = mainEntries.map(entry => ({
                 entry,
-                message: payloadMessageToExport(entry, provider.assistantName, format, doc, { allowEmpty: true }),
+                message: payloadMessageToExport(entry, provider.assistantName, format, doc, {
+                    allowEmpty: true,
+                    preferInterfaceSource: options.interfaceIds?.has(String(entry.message.id || entry.nodeId)) &&
+                        !options.renderedInterfaces?.has(String(entry.message.id || entry.nodeId)) &&
+                        mayHoldDilSource(payloadContentText(entry.message.content)) &&
+                        parseDil(payloadContentText(entry.message.content)).evidence
+                }),
                 descriptors: payloadAttachmentDescriptors(payloadRenderableMessage(entry.message))
             })).filter(item => item.message);
             const images = rendered.reduce((count, item) =>
@@ -4637,7 +4645,6 @@
                 });
                 conversation.widgetScanStatus = options.widgetScanStatus;
                 conversation.widgetScanEvidence = { ...options.widgetScanEvidence, metadataOnly };
-                if (conversation.missingWidgetSnapshots.length) conversation.complete = false;
             }
 
             if (options.includeVariants === true) {
