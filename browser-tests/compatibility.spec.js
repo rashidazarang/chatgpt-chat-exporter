@@ -300,9 +300,9 @@ for (const format of ['markdown', 'html', 'pdf']) {
 // Signed-in ChatGPT scrolls its transcript in a flex-direction: column-reverse
 // container (verified live 2026-09-27): scrollTop is 0 at the newest turn and
 // negative above it, in every engine. A virtualizer mounts one screenful.
-function reversedTranscript(total, widgetImages = {}) {
+function reversedTranscript(total, widgetImages = {}, { viewportHeight = 300, renderDelay = 0 } = {}) {
     return `<!doctype html><html><head><meta charset="utf-8"><title>Reversed transcript - ChatGPT</title></head><body style="margin:0">
-<main><div id="scroller" data-app-action-timeline-scroll role="presentation" style="display:flex;flex-direction:column-reverse;overflow-y:auto;height:300px">
+<main><div id="scroller" data-app-action-timeline-scroll role="presentation" style="display:flex;flex-direction:column-reverse;overflow-y:auto;height:${viewportHeight}px">
 <div id="inner" style="position:relative;flex:none;height:${total * 100}px"></div></div></main>
 <script>
 (() => {
@@ -310,10 +310,22 @@ function reversedTranscript(total, widgetImages = {}) {
     const inner = document.getElementById('inner');
     const mounted = new Map();
     const widgetImages = ${JSON.stringify(widgetImages)};
+    const loadedWidgets = new Set();
+    const loadingWidgets = new Map();
+    let previousTop = scroller.scrollTop;
     const render = () => {
+        const forward = scroller.scrollTop > previousTop;
+        previousTop = scroller.scrollTop;
         const offset = scroller.scrollTop + scroller.scrollHeight - scroller.clientHeight;
         for (let i = 0; i < ${total}; i++) {
             const visible = i * 100 < offset + scroller.clientHeight && i * 100 + 100 > offset;
+            const graphic = widgetImages[i];
+            if (visible && forward && graphic?.loadOnForward && mounted.get(i)?.hasAttribute('data-widget-shell')) {
+                mounted.get(i).remove();
+                mounted.delete(i);
+            }
+            const shell = (graphic?.loadAfterVisible || (graphic?.loadOnForward && !forward)) && !loadedWidgets.has(i);
+            if (visible && shell && graphic.loadOnForward && !graphic.showShell && !mounted.has(i)) continue;
             if (visible && !mounted.has(i)) {
                 const role = i % 2 ? 'assistant' : 'user';
                 const turn = document.createElement('div');
@@ -324,8 +336,8 @@ function reversedTranscript(total, widgetImages = {}) {
                 unit.setAttribute('data-chatgpt-search-message-ids', 'm-' + i);
                 const text = document.createElement('p');
                 text.textContent = 'Message number ' + i + ' of the reversed transcript.';
-                const graphic = widgetImages[i];
-                if (graphic) {
+                if (graphic && !shell) {
+                    loadedWidgets.add(i);
                     const card = document.createElement('div');
                     card.dataset.dComponent = 'card';
                     const image = document.createElement('img');
@@ -337,19 +349,43 @@ function reversedTranscript(total, widgetImages = {}) {
                     );
                     card.append(text, image);
                     unit.appendChild(card);
+                } else if (graphic?.loadAfterVisible) {
+                    turn.removeAttribute('data-turn-key');
+                    unit.style.display = 'contents';
+                    unit.setAttribute('data-chatgpt-search-message-ids', 'm-' + i + ' m-' + i);
+                    unit.innerHTML = '<h4 hidden><span>ChatGPT said:</span><span aria-hidden="true">ChatGPT</span></h4>' +
+                        '<div><div><div><div><div hidden></div><div><div data-d-direction="col"></div></div></div><div></div></div></div></div>';
+                    loadingWidgets.set(i, setTimeout(() => {
+                        loadingWidgets.delete(i);
+                        loadedWidgets.add(i);
+                        mounted.get(i).remove();
+                        mounted.delete(i);
+                        render();
+                    }, graphic.loadAfterVisible));
                 } else {
+                    if (shell) {
+                        turn.setAttribute('data-widget-shell', '');
+                        unit.style.display = 'contents';
+                    }
                     unit.appendChild(text);
                 }
                 turn.appendChild(unit);
                 inner.appendChild(turn);
                 mounted.set(i, turn);
             } else if (!visible && mounted.has(i)) {
+                clearTimeout(loadingWidgets.get(i));
+                loadingWidgets.delete(i);
                 mounted.get(i).remove();
                 mounted.delete(i);
             }
         }
     };
-    scroller.addEventListener('scroll', render);
+    let timer;
+    scroller.addEventListener('scroll', () => {
+        if (!${renderDelay}) return render();
+        clearTimeout(timer);
+        timer = setTimeout(render, ${renderDelay});
+    });
     render();
 })();
 </script></body></html>`;
@@ -451,6 +487,138 @@ test('signed-in Markdown downloads include images from off-screen widgets missin
     expect(markdown).toContain('![Uprising sleeve](images/image-002.png)');
     expect(files.get('images/image-001.png').readUInt32BE(16)).toBe(30);
     expect(files.get('images/image-002.png').readUInt32BE(16)).toBe(31);
+    expect(errors).toEqual([]);
+});
+
+test('a cold widget scan revisits a short viewport and waits for delayed turns', async ({ page }) => {
+    const total = 8;
+    const payload = conversation(total);
+    const widgetImages = {};
+    for (let index = 0; index < total; index++) {
+        const { message } = payload.mapping[`n${index}`];
+        message.id = `m-${index}`;
+        if (index % 2 === 0) continue;
+        message.metadata.model_dil_v2 = { fallbackMarkdown: 'Stored Marley album notes' };
+        widgetImages[index] = { alt: `Marley sleeve ${index}`, width: 30 + index };
+    }
+    const errors = await mount(page, {
+        html: reversedTranscript(total, widgetImages, { viewportHeight: 90, renderDelay: 110 }),
+        payload
+    });
+    const scanMessages = [];
+    page.on('console', message => scanMessages.push(message.text()));
+    await expect(page.getByAltText('Marley sleeve 7')).toHaveCount(1);
+    await expect(page.getByAltText('Marley sleeve 1')).toHaveCount(0);
+
+    const result = await page.evaluate(async () => {
+        const exported = await window.ChatExporterEngine.exportConversationFull({
+            format: 'markdown', renderQuiet: 35, scrollDelay: 230, historyWait: 100,
+            awaitStreaming: false, download: false, notify: false
+        });
+        return {
+            complete: exported.conversation.complete,
+            files: exported.files.map(file => file.path),
+            content: exported.content,
+            scrollTop: document.getElementById('scroller').scrollTop
+        };
+    });
+    expect(result.complete).toBe(true);
+    expect(result.files.filter(file => file.startsWith('images/'))).toHaveLength(4);
+    expect(scanMessages).toContain('[Chat Exporter] Revisiting the transcript to wait for missing widget turns.');
+    for (const index of [1, 3, 5, 7]) expect(result.content).toContain(`![Marley sleeve ${index}]`);
+    expect(result.scrollTop).toBe(0);
+    expect(errors).toEqual([]);
+});
+
+test('known widget placeholders stay on screen long enough to finish rendering', async ({ page }) => {
+    const total = 12;
+    const payload = conversation(total);
+    const widgetImages = {};
+    for (let index = 0; index < total; index++) {
+        const { message } = payload.mapping[`n${index}`];
+        message.id = `m-${index}`;
+        if (index % 2 === 0) continue;
+        message.metadata.model_dil_v2 = { fallbackMarkdown: 'Stored Marley album notes' };
+        widgetImages[index] = {
+            alt: `Marley sleeve ${index}`, width: 30 + index, loadAfterVisible: index === 5 || index === 7 ? 230 : 0
+        };
+    }
+    const errors = await mount(page, { html: reversedTranscript(total, widgetImages, { viewportHeight: 85 }), payload });
+    const result = await page.evaluate(async () => {
+        let progress;
+        const exported = await window.ChatExporterEngine.exportConversationFull({
+            format: 'markdown', renderQuiet: 10, scrollDelay: 65, historyWait: 30,
+            awaitStreaming: false, download: false, notify: false,
+            onProgress: event => { if (event.phase === 'done') progress = event; }
+        });
+        return {
+            complete: exported.conversation.complete,
+            files: exported.files.map(file => file.path),
+            missing: exported.conversation.missingWidgetSnapshots?.map(({ branchPosition, reason }) => [branchPosition, reason]),
+            directlyRevisited: progress.directlyRevisitedWidgets,
+            widgetLoadingWaits: progress.widgetLoadingWaits
+        };
+    });
+    expect(result.complete, JSON.stringify(result)).toBe(true);
+    expect(result.directlyRevisited).toBeGreaterThan(0);
+    expect(result.widgetLoadingWaits).toBeGreaterThan(0);
+    expect(result.files.filter(file => file.startsWith('images/'))).toHaveLength(6);
+    expect(errors).toEqual([]);
+});
+
+test('widget retry skips captured ranges and recovers gaps within the scroll step budget', async ({ page }) => {
+    const total = 24;
+    const payload = conversation(total);
+    const widgetImages = {};
+    for (let index = 0; index < total; index++) {
+        const { message } = payload.mapping[`n${index}`];
+        message.id = `m-${index}`;
+        if (index % 2 === 0) continue;
+        message.metadata.model_dil_v2 = { fallbackMarkdown: 'Stored Marley album notes' };
+        widgetImages[index] = {
+            alt: `Marley sleeve ${index}`, width: 30 + index, loadOnForward: [9, 11, 17].includes(index),
+            showShell: index === 11
+        };
+    }
+    const errors = await mount(page, {
+        html: reversedTranscript(total, widgetImages, { viewportHeight: 140 }),
+        payload
+    });
+    const result = await page.evaluate(async () => {
+        let progress;
+        const realNow = performance.now.bind(performance);
+        let advance = 0;
+        Object.defineProperty(performance, 'now', { value: () => realNow() + advance });
+        const exported = await window.ChatExporterEngine.exportConversationFull({
+            format: 'markdown', renderQuiet: 30, scrollDelay: 100, historyWait: 60, maxScrollSteps: 32,
+            awaitStreaming: false, download: false, notify: false,
+            onProgress: event => {
+                // Nine widgets are available on the first pass. Simulate the
+                // default wall-clock limit just after the retry recovers one.
+                if (event.phase === 'sweep' && event.messages === 10) advance = 120000;
+                if (event.phase === 'done') progress = event;
+            }
+        });
+        return {
+            complete: exported.conversation.complete,
+            content: exported.content,
+            targetedRanges: progress.targetedWidgetRanges,
+            directlyRevisited: progress.directlyRevisitedWidgets,
+            extraTime: progress.widgetRecoveryGrace,
+            retrySteps: progress.widgetRetrySteps,
+            missing: exported.conversation.missingWidgetSnapshots?.map(({ branchPosition, reason }) => [branchPosition, reason])
+        };
+    });
+    expect(result.complete, JSON.stringify({
+        missing: result.missing, direct: result.directlyRevisited, ranges: result.targetedRanges, steps: result.retrySteps
+    })).toBe(true);
+    expect(result.targetedRanges).toBe(2);
+    expect(result.directlyRevisited).toBe(1);
+    expect(result.extraTime).toBe(15000);
+    expect(result.retrySteps).toBeLessThan(12);
+    expect(result.content).toContain('![Marley sleeve 9]');
+    expect(result.content).toContain('![Marley sleeve 11]');
+    expect(result.content).toContain('![Marley sleeve 17]');
     expect(errors).toEqual([]);
 });
 

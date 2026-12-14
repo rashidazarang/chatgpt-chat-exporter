@@ -23,6 +23,8 @@
     // Wall-clock budget for a full sweep. Step counts alone can't bound it —
     // a provider that keeps changing height would hold the page for minutes.
     const DEFAULT_MAX_DURATION = 120000;
+    const WIDGET_RECOVERY_GRACE = 15000;
+    const MAX_WIDGET_RECOVERY_GRACE = 60000;
 
     // Scroll steps a sweep may take. The wall clock is the real bound; this
     // only stops a loop that costs no time. A 166-message conversation in a
@@ -4316,6 +4318,64 @@
         return Math.min(99, Math.max(0, Math.round((covered / Math.max(1, range.travel)) * 100)));
     }
 
+    // Widget hydration can reflow some turns after their positions were
+    // recorded. Retain the longest sequence that still agrees with branch
+    // order so an outlier doesn't force a full traversal.
+    function orderedWidgetAnchors(assistantIds, missingIds, anchors, range, viewportHeight) {
+        const ordered = [];
+        const ends = [];
+        for (const id of assistantIds) {
+            const position = anchors.get(id);
+            if (missingIds.has(id) || position === undefined || position < range.top || position > range.bottom) continue;
+            const band = Math.floor(position / Math.max(1, viewportHeight / 4));
+            let low = 0;
+            let high = ends.length;
+            while (low < high) {
+                const middle = Math.floor((low + high) / 2);
+                if (ends[middle].band <= band) low = middle + 1;
+                else high = middle;
+            }
+            const anchor = { id, position, band, previous: ends[low - 1] };
+            ordered.push(anchor);
+            ends[low] = anchor;
+        }
+        const stable = new Set();
+        for (let anchor = ends.at(-1); anchor; anchor = anchor.previous) stable.add(anchor);
+        return new Map(ordered.filter(anchor => stable.has(anchor)).map(({ id, position }) => [id, position]));
+    }
+
+    // Use one viewport of padding around the nearest retained positions.
+    function widgetRecoveryRanges(assistantIds, missingIds, anchors, range, viewportHeight) {
+        if (!anchors.size) return [];
+        const ranges = [];
+        let previous = range.top;
+        let pending = [];
+        const finishGap = next => {
+            if (pending.length) ranges.push({
+                top: Math.max(range.top, previous - viewportHeight),
+                bottom: Math.min(range.bottom, next + viewportHeight),
+                probes: pending.map((id, index) => ({
+                    id, position: previous + (next - previous) * (index + 1) / (pending.length + 1)
+                })),
+                ids: pending
+            });
+            pending = [];
+        };
+        for (const id of assistantIds) {
+            if (missingIds.has(id)) pending.push(id);
+            const anchor = anchors.get(id);
+            if (anchor === undefined) continue;
+            const position = Math.max(previous, Math.min(range.bottom, anchor));
+            finishGap(position);
+            previous = position;
+        }
+        finishGap(range.bottom);
+        // Keep overlapping gaps independent. Joining them could turn several
+        // useful ranges into one full-length range that the retry would skip.
+        return ranges.filter(gap => gap.bottom - gap.top < range.travel)
+            .sort((a, b) => (a.bottom - a.top) - (b.bottom - b.top));
+    }
+
     function findScrollContainer(doc, provider) {
         const win = getWindow(doc);
         const probe = findMessages(doc, provider)[0];
@@ -4338,12 +4398,9 @@
         return root && root.scrollHeight > root.clientHeight + 10 ? root : null;
     }
 
-    // Wait for the provider to finish mounting whatever the scroll revealed,
-    // instead of sleeping a fixed guess. Resolves as soon as the container has
-    // been quiet for `quiet` ms, and never waits longer than the old fixed
-    // delay — so this can only be faster, never less thorough. Falls back to
-    // the plain sleep where MutationObserver is unavailable.
-    function awaitRenderSettled(doc, container, maxWait, quiet) {
+    // End after a quiet interval, or the ceiling if a cold loader has not
+    // mutated the DOM yet and the caller is explicitly waiting for it.
+    function awaitRenderSettled(doc, container, maxWait, quiet, awaitMutation = false) {
         const win = getWindow(doc);
         const setTimer = win?.setTimeout?.bind(win) || setTimeout;
         const clearTimer = win?.clearTimeout?.bind(win) || clearTimeout;
@@ -4381,9 +4438,8 @@
                 finish();
                 return;
             }
-            // Nothing mounting at all still costs one quiet interval, not a
-            // full delay.
-            quietTimer = setTimer(finish, quiet);
+            // Warm scroll stops can settle even when nothing had to mount.
+            if (!awaitMutation) quietTimer = setTimer(finish, quiet);
         });
     }
 
@@ -4483,8 +4539,11 @@
                         new Set(entries.map(({ message, nodeId }) => String(message.id || nodeId)));
                     if (mountedWidgets.length || (activeIds && mounted.some(element =>
                         providerIds(providerMessageId(element, provider)).some(id => activeIds.has(id))))) {
+                        const standaloneIds = new Set(mainPayloadMessages(entries, true)
+                            .map(({ message, nodeId }) => String(message.id || nodeId)));
                         options = { ...payloadOptions, interfacePayload: payload,
-                            interfaceIds: new Set([...interfaceIds, ...mountedWidgets]), assistantIds };
+                            interfaceIds: new Set([...interfaceIds, ...mountedWidgets]), assistantIds,
+                            recoveryInterfaceIds: new Set([...mountedWidgets, ...[...interfaceIds].filter(id => standaloneIds.has(id))]) };
                     }
                     const conversation = options.interfacePayload ? null :
                         await renderConversationFromPayload(payload, doc, provider, payloadOptions);
@@ -4537,6 +4596,16 @@
         const pendingKeys = new Set();
         let messageSelector = null;
         const inspectedAssistants = new Set();
+        const assistantOrder = new Map(Array.from(options.assistantIds || [], (id, index) => [id, index]));
+        const layoutBounds = (node, scroller) => {
+            if (!node || !scroller.contains(node)) return null;
+            const rect = node.getBoundingClientRect();
+            return rect.height > 0 || rect.width > 0 ? rect : null;
+        };
+        let oldestObservedAssistant = Infinity;
+        const widgetScrollAnchors = new Map();
+        const visibleWidgetTurns = new Set();
+        const waitedForWidgets = new Set();
         const reachedWidgetTurns = new Map();
         const unmatchedWidgetTurns = new Map();
         const widgetCaptureFailures = new Map();
@@ -4548,9 +4617,15 @@
         // interrupted reply's empty unit — once made every later step wait
         // twice, and a live sweep took 370 ms a step.
         const capture = () => {
+            visibleWidgetTurns.clear();
             messageSelector = messageSelector || resolveMessageSelector(doc, provider);
+            let candidates = findMessageCandidates(doc, messageSelector);
+            if (messageSelector && candidates.length === 0) {
+                messageSelector = resolveMessageSelector(doc, provider);
+                candidates = findMessageCandidates(doc, messageSelector);
+            }
             let waiting = 0;
-            findMessageCandidates(doc, messageSelector).forEach(messageElement => {
+            candidates.forEach(messageElement => {
                 let interfaceId;
                 if (state.renderedInterfaces) {
                     interfaceId = renderedInterfaceMessageId(messageElement, provider, options.assistantIds);
@@ -4560,7 +4635,23 @@
                             unmatchedWidgetTurns.set(id, { markup: widgetDiagnosticMarkup(scope), scope });
                         }
                     }
-                    if (!interfaceId || state.renderedInterfaces.has(interfaceId)) return;
+                    if (!interfaceId) return;
+                    oldestObservedAssistant = Math.min(oldestObservedAssistant, assistantOrder.get(interfaceId));
+                    const scroller = state.container;
+                    if (scroller) {
+                        const viewportTop = scroller === doc.scrollingElement || scroller === doc.documentElement
+                            ? 0 : scroller.getBoundingClientRect().top + scroller.clientTop;
+                        // An empty widget can have a zero-height layout box
+                        // under a wrapper that uses display: contents.
+                        const bounds = layoutBounds(scope, scroller) || layoutBounds(scope.closest('[data-turn-key]'), scroller) ||
+                            layoutBounds(scope.querySelector('[data-d-direction]'), scroller) || layoutBounds(scope.firstElementChild, scroller);
+                        const pastTop = bounds?.height === 0 ? bounds.top >= viewportTop : bounds?.bottom > viewportTop;
+                        if (pastTop && bounds.top < viewportTop + scroller.clientHeight) {
+                            widgetScrollAnchors.set(interfaceId, scroller.scrollTop);
+                            visibleWidgetTurns.add(interfaceId);
+                        }
+                    }
+                    if (state.renderedInterfaces.has(interfaceId)) return;
                     const hasWidget = hasRenderedInterface(scope);
                     if (!assistantSample) assistantSample = widgetDiagnosticMarkup(scope);
                     if (options.interfaceIds.has(interfaceId) || hasWidget) {
@@ -4596,7 +4687,10 @@
                     widgetCaptureFailures.set(interfaceId, widgetDiagnosticTrace(error));
                 }
                 if (captured) {
-                    if (interfaceId) inspectedAssistants.add(interfaceId);
+                    if (interfaceId) {
+                        inspectedAssistants.add(interfaceId);
+                        reachedWidgetTurns.delete(interfaceId);
+                    }
                     seenKeys.add(key);
                     pendingKeys.delete(key);
                     return;
@@ -4610,6 +4704,18 @@
         // assistant turns as well before ending a sweep early.
         const allAssistantsInspected = () => state.renderedInterfaces !== null &&
             inspectedAssistants.size === options.assistantIds.size;
+        const needsWidgetRecovery = () => state.renderedInterfaces !== null &&
+            [...options.recoveryInterfaceIds].some(id => !state.renderedInterfaces.has(id));
+        const missingWidgetPrefix = () => {
+            const missing = [];
+            if (!state.renderedInterfaces?.size) return missing;
+            for (const id of options.assistantIds) {
+                if (!options.recoveryInterfaceIds.has(id)) continue;
+                if (state.renderedInterfaces.has(id)) break;
+                missing.push(id);
+            }
+            return missing;
+        };
 
         // An export must not be able to hang the page: every phase runs against
         // one wall-clock budget, however slow the provider is.
@@ -4685,19 +4791,62 @@
         const reattach = scroller => {
             if (scroller.isConnected !== false) return scroller;
             const replacement = findScrollContainer(doc, provider);
-            if (replacement) state.container = replacement;
+            if (replacement) {
+                state.container = replacement;
+                widgetScrollAnchors.clear();
+            }
             return replacement;
         };
 
-        const sweepDownward = async scroller => {
+        let scrollSteps = 0;
+        let widgetRetrySteps = 0;
+        let widgetRetryRecovered = 0;
+        let targetedWidgetRanges = 0;
+        let directlyRevisitedWidgets = 0;
+        let usableWidgetAnchors = 0;
+        let broadWidgetRetry = false;
+        let olderHistoryRetry = false;
+        let olderHistoryLoads = 0;
+        let firstScanReachedOlderEdge = false;
+        let retriedWidgetScan = false;
+        let widgetRecoveryGrace = 0;
+        let capturedAtLastGrace = 0;
+        const widgetRetryExpired = () => {
+            if (!outOfTime()) return false;
+            // A productive default retry can finish loading the remaining
+            // widgets. Leave an explicit maxDuration as a hard cap.
+            if (options.maxDuration !== undefined || widgetRecoveryGrace >= MAX_WIDGET_RECOVERY_GRACE ||
+                state.renderedInterfaces.size <= capturedAtLastGrace || !needsWidgetRecovery()) return true;
+            capturedAtLastGrace = state.renderedInterfaces.size;
+            widgetRecoveryGrace += WIDGET_RECOVERY_GRACE;
+            deadline += WIDGET_RECOVERY_GRACE;
+            return outOfTime();
+        };
+        // A fixed minimum step can skip an entire mounted range in a small window.
+        const scrollStep = scroller => Math.max(1, Math.floor(scroller.clientHeight * 0.75));
+        const captureScrollStop = async (scroller, retry = false) => {
+            const settle = waitForChange => awaitRenderSettled(doc, scroller,
+                Math.min(scrollDelay, Math.max(0, deadline - now(win))), renderQuiet, waitForChange);
+            await settle(retry);
+            if (capture() > 0 && !outOfTime()) {
+                await settle(state.renderedInterfaces !== null);
+                capture();
+            }
+        };
+        const sweepDownward = async (scroller, retry = false, keepRecovering = needsWidgetRecovery) => {
             // Pin to the top until the container stops growing so providers
             // that lazily prepend older history finish loading it. Two stable
             // rounds, because a virtualizer can pause between batches.
             let previousHeight = -1;
             let stableHeights = 0;
             let guard = 0;
-            while (stableHeights < 2 && guard++ < maxScrollSteps && !outOfTime()) {
+            if (retry) {
                 scroller.scrollTop = scrollRange(scroller).top;
+                await captureScrollStop(scroller, true);
+            }
+            while (!retry && stableHeights < 2 && guard++ < maxScrollSteps && !outOfTime()) {
+                scroller.scrollTop = scrollRange(scroller).top;
+                firstScanReachedOlderEdge ||= scroller.scrollTop <= scrollRange(scroller).top + BOTTOM_TOLERANCE;
                 // Deliberately the full delay, not the mutation-driven
                 // settle: this loop waits on a *network* fetch of older
                 // history, which produces no DOM mutation until it lands.
@@ -4719,8 +4868,9 @@
             // scrollTop backwards mid-sweep and would end the sweep early,
             // exporting only the fragment captured so far.
             let stalls = 0;
-            guard = 0;
-            while (guard++ < maxScrollSteps && !outOfTime()) {
+            while (scrollSteps < maxScrollSteps && (!retry || keepRecovering()) &&
+                !(retry ? widgetRetryExpired() : outOfTime())) {
+                scrollSteps++;
                 await awaitVisible();
                 const current = reattach(scroller);
                 if (!current) break;
@@ -4728,18 +4878,8 @@
 
                 const beforeTop = scroller.scrollTop;
                 const beforeCount = state.messages.length;
-                scroller.scrollTop = beforeTop + Math.max(scroller.clientHeight * 0.75, 200);
-                await awaitRenderSettled(doc, scroller, scrollDelay, renderQuiet);
-
-                // Turns mount before their text renders. Give the ones that were
-                // not ready a moment and look again here, while they are still on
-                // screen — once the sweep moves on they are gone, and providers
-                // that snap back to the newest message make a return trip
-                // impossible.
-                if (capture() > 0 && !outOfTime()) {
-                    await awaitRenderSettled(doc, scroller, scrollDelay, renderQuiet);
-                    capture();
-                }
+                scroller.scrollTop = beforeTop + scrollStep(scroller);
+                await captureScrollStop(scroller, retry);
 
                 reportProgress(scroller);
                 emitProgress({ ...describe('sweep'), percent: sweepPercent(scroller) });
@@ -4759,12 +4899,9 @@
             // position that happened to be: a real conversation stalled at
             // 85% and shipped without its last two messages, which are
             // exactly the ones a reader notices are missing.
-            if (!outOfTime()) {
+            if ((!retry || keepRecovering()) && !(retry ? widgetRetryExpired() : outOfTime())) {
                 scroller.scrollTop = scrollRange(scroller).bottom;
-                await awaitRenderSettled(doc, scroller, scrollDelay, renderQuiet);
-                if (capture() > 0 && !outOfTime()) {
-                    await awaitRenderSettled(doc, scroller, scrollDelay, renderQuiet);
-                }
+                await captureScrollStop(scroller, retry);
             }
             return scroller;
         };
@@ -4777,30 +4914,38 @@
         // messages. Sweeping up from the newest message loads each batch on
         // the way, and positions measured from the bottom never move when
         // history is prepended above them.
-        const awaitOlderHistory = async scroller => {
+        const awaitOlderHistory = async (scroller, retry, oldestTarget) => {
             const height = scroller.scrollHeight;
+            const oldest = oldestObservedAssistant;
             emitProgress(describe('history'));
             let quietSince = now(win);
-            while (now(win) - quietSince < historyWait && !outOfTime()) {
+            while (now(win) - quietSince < historyWait && !(retry ? widgetRetryExpired() : outOfTime())) {
                 scroller.scrollTop = scrollRange(scroller).top;
                 await wait(Math.min(scrollDelay, 250));
-                if (scroller.scrollHeight !== height) return true;
+                if (state.renderedInterfaces) capture();
+                // A virtualizer can replace reserved space with actual turns
+                // without changing scrollHeight.
+                if (scroller.scrollHeight !== height || oldestObservedAssistant < oldest ||
+                    (oldestTarget && state.renderedInterfaces.has(oldestTarget))) {
+                    olderHistoryLoads++;
+                    return true;
+                }
                 if (doc.hidden) {
                     if (!(await awaitVisible())) return false;
                     quietSince = now(win);
                 }
             }
-            return scroller.scrollHeight !== height;
+            return false;
         };
 
-        const sweepUpward = async scroller => {
+        const sweepUpward = async (scroller, retry = false, keepRecovering = needsWidgetRecovery) => {
             scroller.scrollTop = scrollRange(scroller).bottom;
-            await awaitRenderSettled(doc, scroller, scrollDelay, renderQuiet);
-            capture();
+            await captureScrollStop(scroller, retry);
 
             let stalls = 0;
-            let guard = 0;
-            while (guard++ < maxScrollSteps && !outOfTime() && !allAssistantsInspected()) {
+            while (scrollSteps < maxScrollSteps && !allAssistantsInspected() && (!retry || keepRecovering()) &&
+                !(retry ? widgetRetryExpired() : outOfTime())) {
+                scrollSteps++;
                 await awaitVisible();
                 const current = reattach(scroller);
                 if (!current) break;
@@ -4808,12 +4953,10 @@
 
                 const beforeTop = scroller.scrollTop;
                 const beforeCount = state.messages.length;
-                scroller.scrollTop = beforeTop - Math.max(scroller.clientHeight * 0.75, 200);
-                await awaitRenderSettled(doc, scroller, scrollDelay, renderQuiet);
-                if (capture() > 0 && !outOfTime()) {
-                    await awaitRenderSettled(doc, scroller, scrollDelay, renderQuiet);
-                    capture();
-                }
+                scroller.scrollTop = beforeTop - scrollStep(scroller);
+                await captureScrollStop(scroller, retry);
+                const atOlderEdge = scroller.scrollTop <= scrollRange(scroller).top + BOTTOM_TOLERANCE;
+                if (!retry && atOlderEdge) firstScanReachedOlderEdge = true;
 
                 reportProgress(scroller, true);
                 // Coverage of what has loaded so far: it reads lower after a
@@ -4826,8 +4969,8 @@
                     stalls = 0;
                     continue;
                 }
-                if (scroller.scrollTop <= scrollRange(scroller).top + BOTTOM_TOLERANCE) {
-                    if (await awaitOlderHistory(scroller)) {
+                if (atOlderEdge) {
+                    if (!retry && await awaitOlderHistory(scroller, false)) {
                         stalls = 0;
                         continue;
                     }
@@ -4838,6 +4981,86 @@
             return scroller;
         };
 
+        const retryWidgetRanges = async (scroller, forward, retryKnownTurns = true) => {
+            const range = scrollRange(scroller);
+            const height = scroller.scrollHeight;
+            const revisit = async (position, ids) => {
+                if (widgetRetryExpired() || scrollSteps >= maxScrollSteps || !(await awaitVisible())) return false;
+                if (!scroller.isConnected || Math.abs(scroller.scrollHeight - height) > scroller.clientHeight) return false;
+                scroller.scrollTop = position;
+                scrollSteps++;
+                await captureScrollStop(scroller, true);
+                const stillVisible = id => visibleWidgetTurns.has(id) && !state.renderedInterfaces.has(id);
+                const loading = ids.filter(id => !waitedForWidgets.has(id) && stillVisible(id));
+                const waitUntil = Math.min(deadline, now(win) + Math.min(scrollDelay * 4, 1500));
+                // Other mutations can settle a scroll stop while the widget
+                // is still loading. Keep this viewport until the target is
+                // captured, disappears, or reaches its one-time wait limit.
+                while (loading.some(stillVisible) && !doc.hidden && scroller.isConnected) {
+                    const remaining = waitUntil - now(win);
+                    if (remaining <= 0) break;
+                    loading.forEach(id => waitedForWidgets.add(id));
+                    await awaitRenderSettled(doc, scroller, Math.min(remaining, 250), renderQuiet, true);
+                    capture();
+                }
+                reportProgress(scroller, !forward);
+                emitProgress({ ...describe('sweep'), percent: sweepPercent(scroller, !forward) });
+                return true;
+            };
+            for (const id of retryKnownTurns ? options.recoveryInterfaceIds : []) {
+                if (state.renderedInterfaces.has(id) || !reachedWidgetTurns.has(id)) continue;
+                const position = widgetScrollAnchors.get(id);
+                if (position === undefined || position < range.top || position > range.bottom) continue;
+                if (!(await revisit(position, [id]))) return reattach(scroller) || scroller;
+                directlyRevisitedWidgets++;
+            }
+            const missing = new Set([...options.recoveryInterfaceIds].filter(id => !state.renderedInterfaces.has(id)));
+            const anchors = orderedWidgetAnchors(options.assistantIds, missing, widgetScrollAnchors, range, scroller.clientHeight);
+            usableWidgetAnchors = anchors.size;
+            const gaps = widgetRecoveryRanges(options.assistantIds, missing, anchors, range, scroller.clientHeight);
+            // Give each missing turn an estimated stop before walking any
+            // long gap. A midpoint can land in a tall neighboring turn.
+            for (const gap of gaps) {
+                if (widgetRetryExpired() || scrollSteps >= maxScrollSteps) break;
+                if (!gap.ids.some(id => !state.renderedInterfaces.has(id))) continue;
+                targetedWidgetRanges++;
+                for (const { id, position } of forward ? gap.probes : gap.probes.slice().reverse()) {
+                    if (state.renderedInterfaces.has(id)) continue;
+                    if (!(await revisit(position, [id]))) return reattach(scroller) || scroller;
+                }
+            }
+            for (const gap of gaps) {
+                if (widgetRetryExpired() || scrollSteps >= maxScrollSteps) break;
+                const stillMissing = () => gap.ids.some(id => !state.renderedInterfaces.has(id));
+                const end = forward ? gap.bottom : gap.top;
+                const direction = forward ? 1 : -1;
+                let position = forward ? gap.top : gap.bottom;
+                while (stillMissing() && scrollSteps < maxScrollSteps && !widgetRetryExpired()) {
+                    if (!(await revisit(position, gap.ids))) return reattach(scroller) || scroller;
+                    if (position === end) break;
+                    const next = position + direction * scrollStep(scroller);
+                    position = forward ? Math.min(end, next) : Math.max(end, next);
+                }
+            }
+            return scroller;
+        };
+
+        const retryOlderWidgetPrefix = async scroller => {
+            const prefix = missingWidgetPrefix();
+            if (olderHistoryRetry || !prefix.length || scrollSteps >= maxScrollSteps || widgetRetryExpired()) return scroller;
+            olderHistoryRetry = true;
+            // Go straight to the loading edge regardless of the scroll
+            // convention, then sweep only until this missing prefix is filled.
+            scroller.scrollTop = scrollRange(scroller).top;
+            await captureScrollStop(scroller, true);
+            while (!state.renderedInterfaces.has(prefix[0]) && !widgetRetryExpired() &&
+                await awaitOlderHistory(scroller, true, prefix[0])) {
+                capture();
+            }
+            const stillMissing = () => prefix.some(id => !state.renderedInterfaces.has(id));
+            return stillMissing() && !widgetRetryExpired() ? sweepDownward(scroller, true, stillMissing) : scroller;
+        };
+
         if (state.renderedInterfaces) capture();
         if (container && !allAssistantsInspected()) {
             const originalTop = container.scrollTop;
@@ -4846,12 +5069,39 @@
             try {
                 await awaitVisible();
 
-                if (scrollRange(scroller).reversed) {
-                    scroller = await sweepUpward(scroller);
-                } else {
-                    scroller = await sweepDownward(scroller);
-                }
+                const reversed = scrollRange(scroller).reversed;
+                scroller = await (reversed ? sweepUpward(scroller) : sweepDownward(scroller));
                 capture();
+                if (needsWidgetRecovery() && scrollSteps < maxScrollSteps && !outOfTime()) {
+                    // A second pass starts where the first ended and gives cold
+                    // loaders time to mutate before treating a viewport as ready.
+                    retriedWidgetScan = true;
+                    const firstPassSteps = scrollSteps;
+                    const firstPassWidgets = state.renderedInterfaces.size;
+                    capturedAtLastGrace = firstPassWidgets;
+                    console.info('[Chat Exporter] Revisiting the transcript to wait for missing widget turns.');
+                    scroller = await retryOlderWidgetPrefix(scroller);
+                    if (needsWidgetRecovery() && scrollSteps < maxScrollSteps && !widgetRetryExpired()) {
+                        scroller = await retryWidgetRanges(scroller, reversed);
+                    }
+                    scroller = await retryOlderWidgetPrefix(scroller);
+                    if (targetedWidgetRanges && needsWidgetRecovery() && scrollSteps < maxScrollSteps && !widgetRetryExpired()) {
+                        // Use the newly observed positions to revisit the gap
+                        // from the other direction before restarting at an edge.
+                        scroller = await retryWidgetRanges(scroller, !reversed, false);
+                    }
+                    scroller = await retryOlderWidgetPrefix(scroller);
+                    if (needsWidgetRecovery() && scrollSteps < maxScrollSteps && !widgetRetryExpired()) {
+                        broadWidgetRetry = true;
+                        const keepRecovering = () => needsWidgetRecovery() && (olderHistoryRetry || !missingWidgetPrefix().length);
+                        scroller = await (reversed ? sweepDownward(scroller, true, keepRecovering) :
+                            sweepUpward(scroller, true, keepRecovering));
+                    }
+                    scroller = await retryOlderWidgetPrefix(scroller);
+                    widgetRetrySteps = scrollSteps - firstPassSteps;
+                    widgetRetryRecovered = state.renderedInterfaces.size - firstPassWidgets;
+                }
+                if (retriedWidgetScan) capture();
             } finally {
                 // Whatever happened, the reader gets their scroll position back.
                 try {
@@ -4886,6 +5136,7 @@
                     const scope = turn?.scope || unmatched?.scope;
                     missingWidgetSnapshots.set(id, {
                         reason, markup: turn?.markup || unmatched?.markup, trace,
+                        waitedForWidget: waitedForWidgets.has(id),
                         reproMarkup: scope ? widgetReproMarkup(scope, `turn-${missingWidgetSnapshots.size + 1}`) : ''
                     });
                 }
@@ -4900,7 +5151,12 @@
                         selector: messageSelector,
                         matchedAssistants: inspectedAssistants.size, eligibleAssistants: options.assistantIds.size,
                         capturedWidgets: state.renderedInterfaces.size, widgetSample, assistantSample,
-                        fixtureSamples: [...fixtureSamples.values()]
+                        fixtureSamples: [...fixtureSamples.values()], scrollSteps, retriedWidgetScan,
+                        viewportHeight: container?.clientHeight, widgetRetrySteps, targetedWidgetRanges,
+                        directlyRevisitedWidgets, widgetLoadingWaits: waitedForWidgets.size,
+                        usableWidgetAnchors, widgetAnchorCount: widgetScrollAnchors.size, broadWidgetRetry,
+                        widgetRecoveryGrace, widgetRetryRecovered,
+                        olderHistoryRetry, olderHistoryLoads, firstScanReachedOlderEdge
                     }
                 });
                 if (conversation) {
@@ -4908,6 +5164,9 @@
                     const last = conversation.messages.at(-1);
                     emitProgress({
                         ...describe('done'), percent: 100, messages: conversation.messages.length, complete: conversation.complete,
+                        widgetRetrySteps, targetedWidgetRanges, directlyRevisitedWidgets, widgetRecoveryGrace,
+                        widgetLoadingWaits: waitedForWidgets.size,
+                        olderHistoryRetry, olderHistoryLoads, firstScanReachedOlderEdge,
                         lastSender: last?.sender || '', lastPreview: normalizeWhitespace(last?.content).slice(0, 90)
                     });
                     return conversation;
@@ -5192,15 +5451,27 @@
             `Chat Exporter ${conversation.version} · ${conversation.providerLabel} · ${format}`,
             `Messages exported: ${conversation.messages.length} of ${conversation.expectedMessages}`,
             `Scroll scan: ${conversation.widgetScanStatus}`,
+            `Scroll steps: ${scan.scrollSteps}; viewport height: ${scan.viewportHeight ?? 'unknown'} px; widget retry pass: ${scan.retriedWidgetScan ? 'yes' : 'no'}`,
+            ...(scan.retriedWidgetScan ? [
+                `Widget retry steps: ${scan.widgetRetrySteps}; targeted ranges visited: ${scan.targetedWidgetRanges}; widget snapshots recovered on retry: ${scan.widgetRetryRecovered}; widget loading waits: ${scan.widgetLoadingWaits}`
+            ] : []),
+            ...(scan.retriedWidgetScan ? [
+                `Widget anchors: ${scan.usableWidgetAnchors} usable of ${scan.widgetAnchorCount}; known turns revisited directly: ${scan.directlyRevisitedWidgets}; broad retry: ${scan.broadWidgetRetry ? 'yes' : 'no'}`
+            ] : []),
+            ...(scan.retriedWidgetScan ? [
+                `Older history: first scan reached the older edge ${scan.firstScanReachedOlderEdge ? 'yes' : 'no'}; resumed towards older turns ${scan.olderHistoryRetry ? 'yes' : 'no'}; progress signals observed: ${scan.olderHistoryLoads}`
+            ] : []),
+            ...(scan.widgetRecoveryGrace ? [`Extra time for productive widget recovery: ${scan.widgetRecoveryGrace / 1000}s`] : []),
             `DOM selector: ${scan.selector || '(none matched)'}`,
             `Assistant records inspected: ${scan.matchedAssistants} of ${scan.eligibleAssistants}`,
             `Widget snapshots captured: ${scan.capturedWidgets}`,
             ...(scan.metadataOnly ? [`Unmatched records with widget metadata only and no standalone export: ${scan.metadataOnly}`] : []),
             `Missing widget snapshots: ${missing.length}`,
-            ...missing.flatMap(({ branchPosition, messageNumber, reason, metadataKeys, hasFallback, sourceLength, hasInterfaceSource, markup, trace }) => [
+            ...missing.flatMap(({ branchPosition, messageNumber, reason, metadataKeys, hasFallback, sourceLength, hasInterfaceSource, markup, trace, waitedForWidget }) => [
                 `- Stored branch position ${branchPosition}${messageNumber ? ` (exported message ${messageNumber})` : ''}: ${reason}.`,
                 `  Payload: ${metadataKeys.join(', ') || 'no widget metadata key'}; fallback ${hasFallback ? 'present' : 'absent'}; ${sourceLength} source characters; interface markup ${hasInterfaceSource ? 'detected' : 'not detected'}.`,
                 ...(messageNumber ? [] : ['  This stored record had no standalone message in the export.']),
+                ...(waitedForWidget ? ['  Targeted retry waited for this widget in the viewport.'] : []),
                 ...(trace ? [`  Capture trace (file paths and error text omitted): ${trace}`] : []),
                 markup ? `  Redacted DOM: ${markup}` : '  DOM: no matching element available to capture.'
             ]),
@@ -5848,6 +6119,8 @@
             tableToHtml,
             collectCitations,
             findScrollContainer,
+            orderedWidgetAnchors,
+            widgetRecoveryRanges,
             messageKey,
             bundleMarkdownImages,
             createZip

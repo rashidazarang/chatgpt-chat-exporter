@@ -3531,6 +3531,34 @@ test('Markdown keeps images from mounted and off-screen widgets whose stored rep
     assert.deepEqual(metadataOnly.missingWidgetSnapshots, []);
 });
 
+test('widget recovery retains usable ranges after a turn reflows out of order', () => {
+    const { orderedWidgetAnchors, widgetRecoveryRanges } = engine.internals;
+    const ids = ['one', 'outlier', 'two', 'missing-a', 'three', 'missing-b', 'four'];
+    const missing = new Set(['missing-a', 'missing-b']);
+    const positions = new Map([
+        ['one', -4900], ['outlier', -100], ['two', -4000], ['three', -2700], ['four', -1200]
+    ]);
+    const range = { top: -5000, bottom: 0, travel: 5000 };
+    const stable = orderedWidgetAnchors(ids, missing, positions, range, 500);
+    assert.deepEqual([...stable.keys()], ['one', 'two', 'three', 'four']);
+    assert.deepEqual(widgetRecoveryRanges(ids, missing, stable, range, 500), [
+        { top: -4500, bottom: -2200, probes: [{ id: 'missing-a', position: -3350 }], ids: ['missing-a'] },
+        { top: -3200, bottom: -700, probes: [{ id: 'missing-b', position: -1950 }], ids: ['missing-b'] }
+    ]);
+});
+
+test('widget recovery plans a separate stop for each consecutive missing turn', () => {
+    const ids = ['before', 'missing-a', 'missing-b', 'missing-c', 'after'];
+    const missing = new Set(ids.slice(1, -1));
+    const anchors = new Map([['before', -4000], ['after', -2000]]);
+    const [range] = engine.internals.widgetRecoveryRanges(ids, missing, anchors, { top: -5000, bottom: 0, travel: 5000 }, 500);
+    assert.deepEqual(range.probes, [
+        { id: 'missing-a', position: -3500 },
+        { id: 'missing-b', position: -3000 },
+        { id: 'missing-c', position: -2500 }
+    ]);
+});
+
 test('a widget capture error keeps the stored reply and reports a redacted DOM and trace', async t => {
     const dom = payloadDom();
     t.after(() => dom.window.close());
@@ -3723,7 +3751,9 @@ test('full extraction sweeps a column-reverse scroller from its newest message u
 // column-reverse scroller that opens on the newest messages and loads older
 // history in batches, only while the view is held at the top, with pauses
 // between batches. History is prepended above, so nothing below moves.
-function installLazyHistory(window, totalMessages, { batch, gaps }) {
+function installLazyHistory(window, totalMessages, {
+    batch, gaps, withWidgets = false, holdOlderEdge = false, earlyShellIndex, stallBeforeOlderEdge = false
+}) {
     const { document } = window;
     const scroller = document.createElement('div');
     scroller.style.overflowY = 'auto';
@@ -3747,7 +3777,9 @@ function installLazyHistory(window, totalMessages, { batch, gaps }) {
             const message = document.createElement('div');
             message.setAttribute('data-message-author-role', i % 2 === 0 ? 'user' : 'assistant');
             message.setAttribute('data-message-id', `msg-${i}`);
-            message.innerHTML = `<p>Message number ${i} with enough body text to pass the export filters.</p>`;
+            message.innerHTML = withWidgets && i % 2
+                ? `<div data-d-component="card"><img alt="Marley album ${i}" src="https://images.example/marley-${i}.png"></div>`
+                : `<p>Message number ${i} with enough body text to pass the export filters.</p>`;
             message.getBoundingClientRect = () => ({ top: topOf(i), bottom: topOf(i) + MESSAGE_HEIGHT, height: MESSAGE_HEIGHT, left: 0, right: 100, width: 100 });
             nodes.set(i, message);
         }
@@ -3758,6 +3790,17 @@ function installLazyHistory(window, totalMessages, { batch, gaps }) {
         while (scroller.firstChild) scroller.removeChild(scroller.firstChild);
         for (let i = oldestLoaded; i < totalMessages; i++) {
             if (topOf(i) < CLIENT_HEIGHT && topOf(i) + MESSAGE_HEIGHT > 0) scroller.appendChild(nodeFor(i));
+        }
+        if (earlyShellIndex !== undefined && oldestLoaded > earlyShellIndex) {
+            const shell = document.createElement('div');
+            shell.dataset.messageAuthorRole = 'assistant';
+            shell.dataset.messageId = `msg-${earlyShellIndex}`;
+            shell.textContent = 'Waiting for the Marley widget to mount';
+            scroller.prepend(shell);
+        }
+        if (holdOlderEdge && scrollTop > -travel() && loading) {
+            window.clearTimeout(loading);
+            loading = null;
         }
         if (oldestLoaded > 0 && scrollTop <= -travel() && !loading) {
             loading = window.setTimeout(() => {
@@ -3774,6 +3817,8 @@ function installLazyHistory(window, totalMessages, { batch, gaps }) {
     Object.defineProperty(scroller, 'scrollTop', {
         get: () => scrollTop,
         set(value) {
+            // Model a virtualizer that stalls on a relative step past the loading edge.
+            if (stallBeforeOlderEdge && oldestLoaded > 0 && value < -travel() && scrollTop > -travel()) return;
             scrollTop = Math.max(-travel(), Math.min(value, 0));
             render();
         }
@@ -3781,6 +3826,37 @@ function installLazyHistory(window, totalMessages, { batch, gaps }) {
     render();
     return { scroller, loads };
 }
+
+test('a placeholder for the oldest widget does not prevent retrying older history', async t => {
+    const dom = new JSDOM('<!doctype html><title>Marley archive</title><body></body>', {
+        url: 'https://chatgpt.com/c/marley-archive', pretendToBeVisual: true
+    });
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const ids = Array.from({ length: 14 }, (_, index) => `msg-${index}`);
+    const payload = payloadWithMessages(ids);
+    for (const id of ids.filter((id, index) => index % 2)) {
+        payload.mapping[`node-${id}`].message.metadata = { model_dil_v2: { fallbackMarkdown: 'Stored Marley album notes' } };
+    }
+    dom.window.fetch = chatGptBackendStub({ payload }).fetch;
+    const { scroller, loads } = installLazyHistory(dom.window, ids.length, {
+        batch: 6, gaps: [80], withWidgets: true, holdOlderEdge: true, earlyShellIndex: 1, stallBeforeOlderEdge: true
+    });
+    let done;
+    const result = await engine.extractConversationFull({
+        document, scrollDelay: 30, renderQuiet: 0, historyWait: 120, awaitStreaming: false,
+        onProgress: event => { if (event.phase === 'done') done = event; }
+    });
+    assert.equal(result.complete, true, JSON.stringify(result.missingWidgetSnapshots?.map(({ branchPosition, reason }) => [branchPosition, reason])));
+    assert.equal(done.firstScanReachedOlderEdge, false);
+    assert.equal(done.olderHistoryRetry, true);
+    assert.ok(done.olderHistoryLoads > 0);
+    assert.deepEqual(loads, [8, 2]);
+    for (const index of [1, 3, 5, 7, 9, 11, 13]) {
+        assert.ok(result.messages[index].content.includes(`![Marley album ${index}](https://images.example/marley-${index}.png)`));
+    }
+    assert.equal(scroller.scrollTop, 0);
+});
 
 test('a turn that never fills in costs a second look only while it is on screen', async () => {
     // Every turn pending anywhere used to make every later step wait twice;
