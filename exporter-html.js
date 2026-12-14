@@ -1748,6 +1748,20 @@
 
         function prepareWidgetMeaning(clone, widgetElements, options) {
             const { format, replacements, widgetRules, debugNodes, controlLabels, liveInputs } = options;
+            // A named list can provide context that is absent from its visible
+            // items. Preserve that semantic name in the static export, while
+            // avoiding a duplicate when the same wording is already visible.
+            widgetElements('[role="list"][aria-label]').forEach(list => {
+                const label = normalizeWhitespace(list.getAttribute('aria-label'));
+                if (!label || normalizeWhitespace(list.textContent).toLowerCase()
+                    .includes(label.toLowerCase())) return;
+                const previous = list.previousElementSibling;
+                if (/^h[1-6]$/.test(previous?.localName || '') &&
+                    normalizeWhitespace(previous.textContent).toLowerCase() === label.toLowerCase()) return;
+                list.before(widgetSection(list, widgetLiteralText(label, format, replacements)));
+                widgetRules?.(list, 'Accessible list name as text');
+            });
+
             widgetElements('[data-d-component="card"]').forEach(card => {
                 if (!card.closest('[data-d-component="grid-item"]')) return;
                 const children = Array.from(card.children);
