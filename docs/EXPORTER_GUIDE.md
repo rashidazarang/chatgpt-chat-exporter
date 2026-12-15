@@ -44,6 +44,18 @@ All shipped exporters are generated from the shared engine in `src/extraction-en
   - Print to PDF using browser (Ctrl+P / Cmd+P)
   - Includes formatting and structure
 
+## Rendered ChatGPT widgets
+
+Widget exports preserve the current rendered state when it is available. Markdown groups cards and carousel slides as list items. Choices become labeled option or action lists, and checklists retain known checked, unchecked, or partial states. Unknown state stays unspecified.
+
+Wrapping labels, labels shared by multiple fields, and accessible control names retain their associations. Radio choices use selection labels rather than checkbox notation. Intervening prose stays in its original order, and code examples are excluded from widget enrichment. A bare progress ratio keeps its source wording.
+
+Calculators with a separate result grid receive Inputs and Results sections. Associated input labels stay with their live values; sliders retain ranges and visible tick labels. Metric figures remain values rather than document headings. Recognizable plan cards keep their feature lists and explicit accessible icon labels.
+
+Charts retain explicit column headings or consistent currency/percentage units. SVG text is also exported as a readable text equivalent; an unlabeled SVG can use its local widget title as its image description. The exporter does not infer missing data, invent graphic descriptions, or derive precise values from bar widths.
+
+Widget debug fixtures retain redacted accessible labels, boolean selection states, tick markers, and SVG text. Drawings and URLs are replaced, and numeric slider attributes remain synthetic, so fixtures support structural comparisons rather than exact value or image comparisons.
+
 ## How to Use
 
 1. **Open ChatGPT conversation** in your browser

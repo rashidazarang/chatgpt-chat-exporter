@@ -1707,6 +1707,428 @@ function assertNoDilSource(body) {
     assert.doesNotMatch(body, /<\/?(?:box|row|radio-group|radio|button|icon|Link|Cite)\b/, `no component tags, got: ${body}`);
 }
 
+const renderedWidgetCases = {
+    'listening-figures': ['Bob Marley listening figures', 'Three Little Birds — 25M+', 'Could You Be Loved — 25M+',
+        'Waiting in Vain — ~12M', 'Illustrative play counts'],
+    'recording-milestones': ['Bob Marley recording milestones', '12 recordings', '1973 — 3 tracks',
+        '1977 — 8 tracks', '1980 — 12 tracks', '9 Studio sessions', '4 Live performances'],
+    'setlist-ratings': ['Bob Marley setlist — listener ratings',
+        'Natural Mystic — 9/10', 'Exodus — 9/10',
+        'Jamming — 8/10', 'Roots, Rock, Reggae — 8/10',
+        'So Much Trouble in the World — 7/10', 'Stir It Up — 7/10',
+        'Satisfy My Soul — 6/10', 'Kaya — 3/10', 'Soul Rebel — 2/10'],
+    'listening-passes': ['Free €0', 'Introduction to dub', 'Early singles', 'Recording credits',
+        'Album €3.50 Per listening session', 'Album listening notes', 'Track commentary', 'Session photographs',
+        'Collector €6.50 Per listening session', 'Complete listening notes', 'Nyabinghi drumming', 'Rare session photographs'],
+    'listening-calculator': ['Marley listening-room attendance calculator', 'Annual visitors — 48000',
+        'Listening-room participation — 4.0%', 'Range 0.5 to 12', '0.5% · 6% · 12%',
+        'Ticket price (€) — 3.50', 'Share for the music archive — 40%', 'Range 0 to 80',
+        'Venue fees — 20%', 'Range 0 to 30', 'Expected listeners 1,920', 'Gross ticket revenue €6,720',
+        'Listening-room proceeds €3,226', 'Annualized event proceeds €38,707', 'Illustrative figures for a Bob Marley exhibition.'],
+    'musical-roots': ["The roots of Bob Marley's music", 'Ska · Nyabinghi drumming · Bob Marley and the Wailers · Jamaica · United Kingdom · Worldwide audiences'],
+    'recording-scorecard': ['Marley recordings — listener scorecard', 'Bass line — 9/10', 'Rhythm guitar — 9/10',
+        'Lead vocal — 8/10', 'Harmony vocals — 7/10', 'Percussion — 6/10',
+        'Keyboard — 5/10', 'Brass — 4/10', 'Tempo — 3/10'],
+    'record-sleeves': ['Bob Marley record sleeves', 'Catch a Fire', "Burnin'", 'Natty Dread', 'Rastaman Vibration', 'Exodus',
+        'Kaya', 'Survival', 'Uprising', 'Confrontation', 'An illustrated selection'],
+    'concert-retrospective': ['Bob Marley concert retrospective', 'Marley on stage', 'A photograph from a concert archive.',
+        '29 Tour dates.', '2 Encore songs.', 'Touring with the Wailers.', '96% Music',
+        '4% Introductions', 'From the concert notes.', 'An illustrated concert retrospective.'],
+    'archive-timeline': ['Bob Marley archive timeline', 'Archive opens · Early recordings · New exhibits · Early years · Later years · Selected tapes acquired',
+        'Early sessions', 'Acquired tapes', 'Exhibits after opening', 'Illustrated timeline'],
+    'record-route': ['From record sleeve to listening room', 'Side A Read the sleeve', 'Bob Marley and the Wailers', 'Sleeve notes',
+        'Recording credits', 'Turn the record over', 'Side B Choose a listening station', 'Headphones Speakers Turntable Listening booth',
+        '37 recordings.', 'Years of reggae.', 'Browse the recordings', 'An illustrated guide'],
+    'career-slides': ['BOB MARLEY LIVE', '37 recordings.', 'THE WAILERS LIVE · 01', '07:30 PM',
+        "When the band took the stage.", 'THE WAILERS LIVE · 02', 'A landmark concert.',
+        '[Image: 1,625]', 'July 18', '1,625 people in the audience.', 'THE WAILERS LIVE · 03',
+        'Every recording has a history.', 'Discover the sessions.', 'Explore the recordings', 'Browse selected moments'],
+    'sleeve-studies': ['The concert sleeve', 'Bob Marley and the Wailers live', 'The illustrated sleeve',
+        'Early Jamaican recordings', 'The band sleeve', 'The musicians behind the recordings',
+        'The live sleeve', 'One band on stage.'],
+    'band-poster': ["BOB MARLEY AND THE WAILERS", "THE BAND ON TOUR", 'Read the credits',
+        'Every recording has its musicians.', 'Meet the band', 'Personnel and recording dates', 'An illustrated Wailers band poster'],
+    'listener-poll': ['Listener question', "Which part of Bob Marley's music stands out?", 'The bass', 'The rhythm guitar',
+        'The vocals', 'The percussion', 'A question for individual listeners.'],
+    'archivist-dialogue': ['Bob Marley archive', 'An illustrated conversation about the Wailers', 'Rita', '@Archivist find the Marley concert poster',
+        '11:20', 'Archivist', 'THE CONCERT ARCHIVE', 'JAMAICA LIVE', 'The Wailers on stage.',
+        'Read the band credits', 'Find the concert notes', 'Browse related concerts', '11:20', 'Archive query', 'An illustrated conversation'],
+    'album-poll': ['Archivist', "Which Bob Marley album would you play first?", 'Catch a Fire', 'Exodus',
+        'Kaya', 'Survival', 'Your selected album: Exodus', 'Choose another album',
+        'A listening exercise for one person.'],
+    'band-lineup': ['The Wailers quiz', 'BAND PERSONNEL · 1 OF 4', 'Who played bass with the Wailers?',
+        'A Aston', 'J Junior', 'R Rita', 'E Earl', 'Next question', "An illustrated question about the Wailers"],
+    'listening-room': ['THE LISTENING ROOM', 'Bob Marley and the Wailers', 'The Marley collection · 6 recordings', 'CONCERT FEATURE',
+        'Marley live', 'Play the excerpt', 'From the Marley archive', 'The London concert',
+        'July · Live recording', 'Read the notes', 'Listen · €4.99', 'Rehearsal tapes',
+        'March · Studio session', 'Read notes · €2.49', 'Listen · €4.99', 'The summer tour', 'June–September · Performances',
+        'Read the notes', 'Listen · €4.99', 'The Wailers together', '1970s · Band recordings', 'Read the notes',
+        'Listen · €4.99', 'The complete Marley collection', 'All recordings and sleeve notes', '€15.00']
+};
+
+function assertTextInOrder(text, expected, format) {
+    let offset = 0;
+    for (const part of expected) {
+        const index = text.indexOf(part, offset);
+        assert.ok(index >= 0, `${format} is missing "${part}" after offset ${offset}: ${text}`);
+        offset = index + part.length;
+    }
+}
+
+const widgetImageCounts = {
+    'record-sleeves': 9,
+    'concert-retrospective': 2,
+    'sleeve-studies': 4,
+    'band-poster': 5,
+    'archivist-dialogue': 1,
+    'listening-room': 5
+};
+
+const widgetFixtureWindow = new JSDOM(readFixture('chatgpt-rendered-widgets.html')).window;
+const widgetFixtures = widgetFixtureWindow.document;
+test.after(() => widgetFixtureWindow.close());
+
+for (const [id, expected] of Object.entries(renderedWidgetCases)) {
+    test(`rendered ChatGPT widget export: ${id}`, async t => {
+        const payload = dilPayload('<card gap={3}><caption>Widget</caption></card>', {
+            model_dil_v2: { fallbackMarkdown: 'Stored widget fallback' }
+        });
+        const dom = payloadDom();
+        t.after(() => dom.window.close());
+        const doc = dom.window.document;
+        const turn = doc.querySelector('[data-message-author-role="assistant"]');
+        turn.dataset.messageId = 'd2';
+        turn.replaceChildren(doc.importNode(widgetFixtures.getElementById(id).content, true));
+        if (id === 'listening-calculator') {
+            turn.querySelector('input').value = '48000';
+            const hiddenInput = doc.createElement('input');
+            hiddenInput.dataset.dComponent = 'input';
+            hiddenInput.hidden = true;
+            hiddenInput.value = 'Internal fixture value';
+            turn.querySelector('[data-d-component="card"]').append(hiddenInput);
+        }
+        dom.window.fetch = chatGptBackendStub({ payload }).fetch;
+
+        const options = { document: doc, provider: 'chatgpt', scroll: false, awaitStreaming: false };
+        const conversation = await engine.extractConversationFull({ ...options, format: 'markdown' });
+        const markdown = conversation.messages[1].content;
+        assert.equal(conversation.source, 'payload');
+        assert.equal(conversation.messages.length, 2);
+        assert.ok(markdown.includes('\n\n**Stored reply (may include initial widget values)**\n\nStored widget fallback'));
+        assert.doesNotMatch(markdown, /Share image|Add to Favorites|(?:Previous|Next) carousel items|data-d-component/);
+
+        const chartRows = ['listening-figures', 'recording-milestones', 'setlist-ratings', 'recording-scorecard'].includes(id)
+            ? expected.filter(part => / — [\d~]/.test(part)) : [];
+        if (chartRows.length) {
+            const rows = [...markdown.matchAll(/^\| (.+?) \| (.+?) \|$/gm)];
+            assert.deepEqual(rows.slice(2).map(([, label, value]) => `${label} — ${value}`), chartRows);
+        }
+        const markdownText = markdown.replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+            .replace(/^\| (.*?) \| (.*?) \|$/gm, '$1 — $2')
+            .replace(/^[ \t]*[#]+ |^[ \t]*---$|^[ \t]*- /gm, '').replace(/\*\*/g, '').replace(/\s+/g, ' ').trim();
+        assertTextInOrder(markdownText, expected, 'Markdown');
+
+        const htmlExport = await engine.extractConversationFull({ ...options, format: 'html', chatGptMetadata: false });
+        const html = doc.createElement('template');
+        html.innerHTML = htmlExport.messages[1].content;
+        assert.equal(html.content.querySelector('button, input, svg, [data-d-component]'), null);
+        const remoteImages = Array.from(turn.querySelectorAll('img[src^="https:"]'));
+        assert.equal(remoteImages.length, widgetImageCounts[id] ?? 0);
+        assert.deepEqual(Array.from(html.content.querySelectorAll('img[src^="https:"]'), img => [img.src, img.alt]),
+            remoteImages.map(img => [img.src, img.alt]));
+        assert.deepEqual(Array.from(markdown.matchAll(/!\[[^\]]*\]\((https:[^)]*)\)/g), match => match[1]),
+            remoteImages.map(img => img.src));
+        const htmlChartRows = Array.from(html.content.querySelectorAll('.widget-chart tbody tr'));
+        assert.deepEqual(htmlChartRows.map(row => Array.from(row.cells, cell => cell.textContent).join(' — ')), chartRows);
+        for (const row of htmlChartRows) {
+            const bars = row.querySelector('.widget-chart-bars');
+            assert.equal(bars.getAttribute('aria-hidden'), 'true');
+            assert.equal(bars.childElementCount, id === 'recording-scorecard' ? 10 : 1);
+            row.cells[0].append(' — ');
+        }
+        html.content.querySelectorAll('p, div, h1, h2, h3, hr').forEach(element => element.after(' '));
+        assertTextInOrder(html.content.textContent.replace(/\s+/g, ' ').trim(), expected, 'HTML');
+
+        if (id === 'listening-calculator') {
+            assert.doesNotMatch(markdown, /40000|value unavailable|Internal fixture value/i);
+            assert.doesNotMatch(htmlExport.messages[1].content, /Internal fixture value/);
+            assert.match(markdown, /Annual visitors — 48000/);
+            assert.match(markdown, /\n\n---\n\n\*\*Results\*\*\n\n- Expected listeners/);
+        }
+    });
+}
+
+test('rendered widgets preserve mixed row text and omit non-text input values', t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const turn = document.querySelector('[data-message-author-role="assistant"]');
+    turn.innerHTML = `<div data-d-component="card">
+        <div data-d-component="row">Selected recording<p>Exodus</p><p>1977</p></div>
+        <input data-d-component="input" type="number" value="0">
+        <input data-d-component="input" type="checkbox" value="Band membership">
+        <input data-d-component="input" type="password" value="Archive passphrase">
+    </div>`;
+    const markdown = engine.extractConversation({ document, format: 'markdown' }).messages[1].content;
+    assertTextInOrder(markdown, ['Selected recording', 'Exodus', '1977', '\n0'], 'Markdown');
+    assert.doesNotMatch(markdown, /Band membership|Archive passphrase/);
+});
+
+test('Markdown captures mounted widgets when the stored reply contains only captions and no widget metadata', async t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const turn = document.querySelector('[data-message-author-role="assistant"]');
+    turn.dataset.messageId = 'd2';
+    const widgetIds = ['listening-figures', 'setlist-ratings', 'musical-roots', 'recording-scorecard'];
+    const captions = ['Bob Marley listening figures', 'Bob Marley setlist — listener ratings',
+        "The roots of Bob Marley's music", 'Marley recordings — listener scorecard'];
+    turn.replaceChildren(...widgetIds.map(id => document.importNode(widgetFixtures.getElementById(id).content, true)));
+    dom.window.fetch = chatGptBackendStub({ payload: dilPayload(captions.join('\n\n')) }).fetch;
+
+    const conversation = await engine.extractConversationFull({ document, scroll: false, awaitStreaming: false });
+    assert.equal(conversation.source, 'payload');
+    const live = conversation.messages[1].content.split('**Stored reply')[0];
+    assert.match(live, /\| Three Little Birds \| 25M\+ \|/);
+    assert.match(live, /\| Natural Mystic \| 9\/10 \|/);
+    assert.match(live, /Ska · Nyabinghi drumming/);
+    assert.match(live, /\| Bass line \| 9\/10 \|/);
+});
+
+test('a mounted widget survives when its stored assistant message is empty', async t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const turn = document.querySelector('[data-message-author-role="assistant"]');
+    turn.removeAttribute('data-message-id');
+    turn.setAttribute('data-chatgpt-search-message-ids', 'd2 d2 media-record');
+    turn.replaceChildren(document.importNode(widgetFixtures.getElementById('listening-figures').content, true));
+    dom.window.fetch = chatGptBackendStub({ payload: dilPayload('') }).fetch;
+
+    const conversation = await engine.extractConversationFull({ document, scroll: false, awaitStreaming: false });
+    assert.equal(conversation.expectedMessages, 2);
+    assert.equal(conversation.messages.length, 2);
+    assert.match(conversation.messages[1].content, /\| Three Little Birds \| 25M\+ \|/);
+});
+
+test('Markdown keeps ordinary DOM images alongside their stored replies', async t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const turn = document.querySelector('[data-message-author-role="assistant"]');
+    turn.dataset.messageId = 'd2';
+    turn.innerHTML = '<p>Mounted caption</p><a href="https://example.com/archive">Sleeve notes' +
+        '<img src="https://example.com/sleeve.png" alt="Marley sleeve"></a>';
+    dom.window.fetch = chatGptBackendStub({ payload: dilPayload('Stored Marley archive') }).fetch;
+
+    const conversation = await engine.extractConversationFull({ document, scroll: false, awaitStreaming: false });
+    assert.equal(conversation.source, 'payload');
+    assert.equal(conversation.messages[1].content,
+        'Stored Marley archive\n\n![Marley sleeve](https://example.com/sleeve.png)');
+    assert.equal(conversation.imageReport.observed, 1);
+    assert.equal(conversation.imageReport.notExported, 0);
+});
+
+test('a widget snapshot only merges with an assistant record shown to the reader', async t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const turn = document.querySelector('[data-message-author-role="assistant"]');
+    turn.removeAttribute('data-message-id');
+    turn.setAttribute('data-chatgpt-search-message-ids', 'hidden tool answer');
+    turn.replaceChildren(document.importNode(widgetFixtures.getElementById('listening-figures').content, true));
+
+    const payload = payloadWithMessages(['prompt', 'hidden', 'tool', 'answer']);
+    const { message: hidden } = payload.mapping['node-hidden'];
+    const { message: tool } = payload.mapping['node-tool'];
+    const { message: answer } = payload.mapping['node-answer'];
+    hidden.metadata = { is_visually_hidden_from_conversation: true };
+    hidden.content.parts = ['Hidden Marley archive notes'];
+    tool.author.role = 'assistant';
+    tool.recipient = 'catalogue';
+    tool.content.parts = ['Internal Marley archive lookup'];
+    answer.content.parts = ['Bob Marley listening figures'];
+    dom.window.fetch = chatGptBackendStub({ payload }).fetch;
+
+    const { messages } = await engine.extractConversationFull({ document, scroll: false, awaitStreaming: false });
+    assert.equal(messages.length, 2);
+    assert.match(messages[1].content, /\| Three Little Birds \| 25M\+ \|/);
+    assert.doesNotMatch(messages[1].content, /Hidden Marley archive notes|Internal Marley archive lookup/);
+});
+
+test('a chart-like wrapper keeps the notes between its label and graphic', t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const turn = document.querySelector('[data-message-author-role="assistant"]');
+    turn.replaceChildren(document.importNode(widgetFixtures.getElementById('listening-figures').content, true));
+    const rows = turn.querySelectorAll('[data-d-component="row"]');
+    rows[1].after('These listening figures come from the Marley archive.');
+    const { content: markdown } = engine.extractConversation({ document }).messages[1];
+    assertTextInOrder(markdown, ['Three Little Birds', 'Could You Be Loved', 'These listening figures come from the Marley archive.',
+        'Waiting in Vain'], 'Markdown');
+    const { content: html } = engine.extractConversation({ document, format: 'html' }).messages[1];
+    assertTextInOrder(html, ['Three Little Birds', 'Could You Be Loved', 'These listening figures come from the Marley archive.',
+        'Waiting in Vain', 'width:48%'], 'HTML');
+});
+
+test('widget rows with layout spacers keep their inline formatting', t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    document.querySelector('[data-message-author-role="assistant"]').innerHTML = `<div data-d-component="card">
+        <div data-d-component="row"><p><em>Exodus</em></p><div data-d-component="box" style="width:24px"></div><p>1977</p></div>
+        <div data-d-component="row"><p><em>Survival</em></p><div data-d-component="box" style="width:24px"></div><p>1979</p></div>
+    </div>`;
+    const { content } = engine.extractConversation({ document, format: 'html' }).messages[1];
+    assert.match(content, /<em>Exodus<\/em> — 1977/);
+    assert.match(content, /<em>Survival<\/em> — 1979/);
+});
+
+test('chart table cells preserve literal Markdown syntax', t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const turn = document.querySelector('[data-message-author-role="assistant"]');
+    turn.replaceChildren(document.importNode(widgetFixtures.getElementById('listening-figures').content, true));
+    turn.querySelector('[data-d-component="row"] p').textContent = 'Marley archive | *Live* [A]';
+    const { content } = engine.extractConversation({ document }).messages[1];
+    assert.ok(content.includes('| Marley archive \\| \\*Live\\* \\[A\\] | 25M+ |'), content);
+});
+
+test('rendered ChatGPT widget export: all four carousel graphics use available canvas output', t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document, HTMLCanvasElement } = dom.window;
+    const turn = document.querySelector('[data-message-author-role="assistant"]');
+    turn.replaceChildren(document.importNode(widgetFixtures.getElementById('career-slides').content, true));
+    const images = Array.from(turn.querySelectorAll('img[data-d-component="svg"]'));
+    assert.equal(images.length, 4);
+    for (const img of images) {
+        Object.defineProperties(img, {
+            complete: { value: true },
+            naturalWidth: { value: 180 },
+            naturalHeight: { value: 100 }
+        });
+    }
+
+    // jsdom has no rasterizer. Verify the exporter sends all four images to
+    // canvas, then emits the resulting image bytes into the export.
+    const drawn = [];
+    const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    dom.window.CanvasRenderingContext2D = class {};
+    HTMLCanvasElement.prototype.getContext = () => ({ drawImage: img => drawn.push(img) });
+    HTMLCanvasElement.prototype.toDataURL = () => png;
+
+    const markdown = engine.extractConversation({ document, format: 'markdown' }).messages[1].content;
+    assert.deepEqual(drawn, images);
+    assert.equal(markdown.split(png).length - 1, 4);
+    assert.doesNotMatch(markdown, /data:image\/svg/);
+});
+
+test('a live widget retains DOM and stored references and leaves the attachment budget for stored turns', async t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const [user, assistant] = document.querySelectorAll('[data-message-author-role]');
+    user.dataset.messageId = 'd1';
+    user.innerHTML = '<img alt="Mounted sleeve" src="data:image/png;base64,iVBORw==">';
+    assistant.dataset.messageId = 'd2';
+    assistant.innerHTML = `<div data-d-component="card"><p>Bob Marley sleeve notes</p>
+        <div data-content-reference-type="sources_footnote" data-assistant-sources-payload='[
+            {"url":"https://example.com/sleeve","title":"Sleeve"},
+            {"url":"https://example.com/recording","title":"Recording"}]'></div></div>`;
+    const payload = dilPayload('<card><caption>Stored sleeve notes</caption></card>', {
+        model_dil_v2: { fallbackMarkdown: 'Stored sleeve notes' },
+        content_references: [{ items: [
+            { url: 'https://example.com/sleeve', title: 'The sleeve notes' },
+            { url: 'https://example.com/archive', title: 'Archive' }
+        ] }]
+    });
+    payload.mapping['node-d1'].message.metadata.attachments = [
+        { id: 'file-sleeve', name: 'sleeve.png', mime_type: 'image/png' }
+    ];
+    const { fetch } = chatGptBackendStub({ payload });
+    dom.window.fetch = async (input, init) => String(input).includes('/backend-api/files/download/')
+        ? { ok: true, status: 200, headers: { get: name => name === 'content-type' ? 'image/png' : null },
+            arrayBuffer: async () => Uint8Array.from([137, 80, 78, 71]).buffer }
+        : fetch(input, init);
+
+    const { messages } = await engine.extractConversationFull({
+        document, scroll: false, awaitStreaming: false, maxTotalEmbeddedImageBytes: 4
+    });
+    assert.match(messages[0].content, /!\[sleeve\.png\]\(data:image\/png;base64,iVBORw==\)/);
+    assert.equal(messages[1].content, 'Bob Marley sleeve notes\n\n**Stored reply (may include initial widget values)**\n\nStored sleeve notes\n\n**References:**\n\n' +
+        '1. [The sleeve notes](https://example.com/sleeve)\n2. [Recording](https://example.com/recording)\n3. [Archive](https://example.com/archive)');
+});
+
+test('a mounted widget keeps its live input and the complete stored reply', async t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const turn = document.querySelector('[data-message-author-role="assistant"]');
+    turn.dataset.messageId = 'd2';
+    turn.innerHTML = `<p>Listen to Bob Marley at the archive.</p><p>Adjustment: +5.</p>
+        <div data-d-component="card"><h2>Marley listening room</h2>
+        <label data-d-component="label">Annual visitors</label><input data-d-component="input" type="number" value="200"></div>`;
+    turn.querySelector('input').value = '240';
+    const fallbackMarkdown = [
+        'Listen to Bob Marley at the archive.',
+        '**Marley listening room**',
+        'Annual visitors: 200',
+        '**Recording credits**',
+        'Aston Barrett',
+        '[Concert archive](https://example.com/marley-archive)',
+        'Adjustment: -5.',
+        '~~~text\nSide A\n\nSide B\n~~~',
+        'Read the original sleeve notes for more details.'
+    ].join('\n\n');
+    const payload = dilPayload('Opaque widget data', { model_dil_v2: { fallbackMarkdown } });
+    dom.window.fetch = chatGptBackendStub({ payload }).fetch;
+
+    const { messages } = await engine.extractConversationFull({ document, scroll: false, awaitStreaming: false });
+    const text = messages[1].content;
+    const [live, stored] = text.split('\n\n**Stored reply (may include initial widget values)**\n\n');
+    assertTextInOrder(live, ['Listen to Bob Marley', 'Marley listening room', 'Annual visitors', '240'], 'Markdown');
+    assert.equal(stored, fallbackMarkdown);
+});
+
+test('a reply skips the stored section when it exactly matches the live snapshot', async t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const turn = document.querySelector('[data-message-author-role="assistant"]');
+    turn.dataset.messageId = 'd2';
+    turn.innerHTML = '<div data-d-component="card"><h2>Marley listening room</h2><p>Live archive notes</p></div>';
+    const payload = dilPayload('Opaque widget data', {
+        model_dil_v2: { fallbackMarkdown: '## Marley listening room\n\nLive archive notes' }
+    });
+    dom.window.fetch = chatGptBackendStub({ payload }).fetch;
+
+    const { messages } = await engine.extractConversationFull({ document, scroll: false, awaitStreaming: false });
+    assert.equal(messages[1].content, '## Marley listening room\n\nLive archive notes');
+});
+
+test('a rendered widget exports visible control state and escapes literal input as Markdown', t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const turn = document.querySelector('[data-message-author-role="assistant"]');
+    turn.innerHTML = `<div data-d-component="card">
+        <label data-d-component="label">Bob Marley catalogue filter</label>
+        <input data-d-component="input" value="Exodus">
+        <div hidden><button data-d-component="button">Hidden archive menu</button></div>
+        <input data-d-component="input" type="password" value="Private archive code">
+        <div data-d-component="slider"><span role="slider" aria-valuemin="1970" aria-valuemax="1980" aria-valuenow="1973"></span>
+            <span role="slider" aria-valuemin="1970" aria-valuemax="1980" aria-valuenow="1977"></span></div>
+    </div>`;
+    turn.querySelector('input').value = '[Exodus](/album)';
+    const { content } = engine.extractConversation({ document }).messages[1];
+    assert.ok(content.includes('\\[Exodus\\]\\(\\/album\\)'), content);
+    assert.match(content, /1973 to 1977 · Range 1970 to 1980/);
+    assert.doesNotMatch(content, /Hidden archive menu|Private archive code/);
+});
+
 test('an interface reply exports the Markdown fallback ChatGPT stores beside it (issue #47)', async () => {
     const payload = dilPayload(DIL_LINK_SOURCE, {
         model_dil_v2: {
@@ -3054,6 +3476,179 @@ function installVirtualizedConversation(window, totalMessages, options = {}) {
     return scroller;
 }
 
+test('Markdown keeps images from mounted and off-screen widgets whose stored replies omit them', async t => {
+    const dom = new JSDOM('<!doctype html><title>Marley archive</title><body></body>', {
+        url: 'https://chatgpt.com/c/marley-archive',
+        pretendToBeVisual: true
+    });
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const ids = Array.from({ length: 8 }, (_, index) => `msg-${index}`);
+    const payload = payloadWithMessages(ids);
+    const scroller = installVirtualizedConversation(dom.window, ids.length, { clientHeight: 400 });
+    scroller.scrollTop = scroller.scrollHeight;
+    document.querySelector('[data-message-id="msg-7"]').innerHTML =
+        '<div data-d-component="card"><label data-d-component="label">Listening-room visitors</label>' +
+        '<input type="number" data-d-component="input" value="120">' +
+        '<img alt="Uprising sleeve" src="https://images.example/marley-uprising.png"></div>';
+    assert.ok(document.querySelector('[data-message-id="msg-7"] img'));
+    scroller.scrollTop = 0;
+    assert.equal(document.querySelector('[data-message-id="msg-7"]'), null);
+    document.querySelector('[data-message-id="msg-1"]').innerHTML =
+        '<div data-d-component="card"><label data-d-component="label">Listening stations</label>' +
+        '<input type="number" data-d-component="input" value="8">' +
+        '<img alt="Exodus sleeve" src="https://images.example/marley-exodus.png"></div>';
+    dom.window.fetch = chatGptBackendStub({ payload }).fetch;
+
+    const options = { document, scrollDelay: 0, renderQuiet: 0, awaitStreaming: false };
+    const widget = payload.mapping['node-msg-7'].message;
+    widget.content.parts = ['Stored Marley archive'];
+    const stored = await engine.extractConversationFull({ ...options, scroll: false });
+    assert.match(stored.messages[1].content, /^Listening stations\n\n8\b/);
+    assert.ok(stored.messages[1].content.includes('![Exodus sleeve](https://images.example/marley-exodus.png)'));
+    assert.equal(stored.messages.at(-1).content, 'Stored Marley archive');
+
+    widget.metadata = { model_dil_v2: {} };
+    const missingMountedWidget = payload.mapping['node-msg-3'].message;
+    missingMountedWidget.metadata = { model_dil_v2: {} };
+    const partial = await engine.exportConversationFull({
+        ...options, scroll: false, download: false, notify: false
+    });
+    assert.equal(partial.conversation.complete, false);
+    assert.deepEqual(partial.conversation.messages, stored.messages);
+    assert.match(partial.content, /this export may be incomplete/);
+    const report = partial.content.match(/```text\n([\s\S]+?)\n```/)[1];
+    assert.match(report, /Messages exported: 8 of 8/);
+    assert.match(report, /Payload message coverage: complete; 0 messages unreached; unfinished response: no; unresolved reports: 0/);
+    assert.match(report, /Scroll scan: disabled/);
+    assert.match(report, /Assistant turns matched by widget DOM scan: 2 of 4/);
+    assert.match(report, /Widget snapshot coverage: incomplete; 1 snapshot captured; 2 known snapshots missing/);
+    assert.match(report, /Widget content sources: DOM snapshots 1; stored interface source 0; stored fallback 0; unavailable 2/);
+    assert.match(report, /Missing widget snapshots: 2/);
+    assert.match(report, /Stored branch position 4 \(exported message 4\): Matching turn was reached but no widget was visible/);
+    assert.match(report, /Stored branch position 8 \(exported message 8\): Matching turn was not reached/);
+    assert.match(report, /Widget content source used: unavailable/);
+    assert.match(report, /Payload: model_dil_v2; fallback absent; \d+ source characters; interface markup not detected/);
+    assert.match(report, /Redacted DOM: <div data-message-id="\[redacted\]" data-message-author-role="assistant"><p><\/p><\/div>/);
+    assert.match(report, /Reference widget DOM from the same scan \(redacted\):.*data-d-component="card"/);
+    assert.doesNotMatch(report, /Marley|msg-|https?:|Exodus/);
+    missingMountedWidget.metadata = {};
+
+    const firstWidget = payload.mapping['node-msg-1'].message;
+    for (const markedId of [null, firstWidget.id, widget.id]) {
+        firstWidget.metadata = markedId === firstWidget.id ? { model_dil_v2: {} } : {};
+        widget.metadata = markedId === widget.id ? { model_dil_v2: {} } : {};
+        const swept = await engine.extractConversationFull(options);
+        assert.equal(swept.source, 'payload');
+        assert.equal(swept.complete, true);
+        assert.equal(swept.missingWidgetSnapshots, undefined);
+        assert.equal(swept.messages.length, ids.length);
+        assert.deepEqual(swept.messages.slice(0, -1), stored.messages.slice(0, -1));
+        assert.equal(swept.messages.at(-1).content,
+            'Listening-room visitors\n\n120\n\n![Uprising sleeve](https://images.example/marley-uprising.png)' +
+            '\n\n**Stored reply (may include initial widget values)**\n\nStored Marley archive');
+        assert.equal(scroller.scrollTop, 0);
+    }
+
+    widget.metadata = {};
+    const progressRecord = payload.mapping['node-msg-6'].message;
+    progressRecord.author.role = 'assistant';
+    progressRecord.metadata = { model_dil_v2: { fallbackMarkdown: 'Working on the archive notes' } };
+    const metadataOnly = await engine.extractConversationFull({ ...options, scroll: false });
+    assert.equal(metadataOnly.complete, true);
+    assert.equal(metadataOnly.widgetScanEvidence.metadataOnly, 1);
+    assert.deepEqual(metadataOnly.missingWidgetSnapshots, []);
+});
+
+test('widget diagnostics distinguish stored interface source recovery from fallback', async t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const turn = dom.window.document.querySelector('[data-message-author-role="assistant"]');
+    turn.dataset.messageId = 'd2';
+    const payload = dilPayload('<card gap={3}><caption>Recovered widget title</caption></card>', {
+        model_dil_v2: { fallbackMarkdown: 'Stored widget fallback' }
+    });
+    dom.window.fetch = chatGptBackendStub({ payload }).fetch;
+
+    const result = await engine.exportConversationFull({
+        document: dom.window.document, scroll: false, awaitStreaming: false, download: false, notify: false, debugWidgets: true
+    });
+    assert.equal(result.conversation.complete, false, 'a missing DOM snapshot remains a widget fidelity warning');
+    assert.equal(result.conversation.widgetRecoverySummary.storedInterfaceSource, 1);
+    assert.equal(result.conversation.widgetScanEvidence.matchedAssistantTurns, 1);
+    assert.equal(result.conversation.missingWidgetSnapshots[0].recoverySource, 'stored interface source');
+    assert.match(result.content, /Widget content sources: DOM snapshots 0; stored interface source 1; stored fallback 0; unavailable 0/);
+    assert.match(result.content, /Widget content source used: stored interface source/);
+    assert.match(result.conversation.messages[1].content, /Recovered widget title/);
+
+    const fallbackDom = payloadDom();
+    t.after(() => fallbackDom.window.close());
+    fallbackDom.window.document.querySelector('[data-message-author-role="assistant"]').dataset.messageId = 'd2';
+    fallbackDom.window.fetch = chatGptBackendStub({ payload: dilPayload('Opaque widget data', {
+        model_dil_v2: { fallbackMarkdown: 'Stored widget fallback' }
+    }) }).fetch;
+    const fallback = await engine.exportConversationFull({
+        document: fallbackDom.window.document, scroll: false, awaitStreaming: false,
+        download: false, notify: false, debugWidgets: true
+    });
+    assert.equal(fallback.conversation.widgetRecoverySummary.storedFallback, 1);
+    assert.equal(fallback.conversation.missingWidgetSnapshots[0].recoverySource, 'stored fallback');
+    assert.match(fallback.content, /Widget content source used: stored fallback/);
+    assert.match(fallback.conversation.messages[1].content, /Stored widget fallback/);
+});
+
+test('widget recovery retains usable ranges after a turn reflows out of order', () => {
+    const { orderedWidgetAnchors, widgetRecoveryRanges } = engine.internals;
+    const ids = ['one', 'outlier', 'two', 'missing-a', 'three', 'missing-b', 'four'];
+    const missing = new Set(['missing-a', 'missing-b']);
+    const positions = new Map([
+        ['one', -4900], ['outlier', -100], ['two', -4000], ['three', -2700], ['four', -1200]
+    ]);
+    const range = { top: -5000, bottom: 0, travel: 5000 };
+    const stable = orderedWidgetAnchors(ids, missing, positions, range, 500);
+    assert.deepEqual([...stable.keys()], ['one', 'two', 'three', 'four']);
+    assert.deepEqual(widgetRecoveryRanges(ids, missing, stable, range, 500), [
+        { top: -4500, bottom: -2200, probes: [{ id: 'missing-a', position: -3350 }], ids: ['missing-a'] },
+        { top: -3200, bottom: -700, probes: [{ id: 'missing-b', position: -1950 }], ids: ['missing-b'] }
+    ]);
+});
+
+test('widget recovery plans a separate stop for each consecutive missing turn', () => {
+    const ids = ['before', 'missing-a', 'missing-b', 'missing-c', 'after'];
+    const missing = new Set(ids.slice(1, -1));
+    const anchors = new Map([['before', -4000], ['after', -2000]]);
+    const [range] = engine.internals.widgetRecoveryRanges(ids, missing, anchors, { top: -5000, bottom: 0, travel: 5000 }, 500);
+    assert.deepEqual(range.probes, [
+        { id: 'missing-a', position: -3500 },
+        { id: 'missing-b', position: -3000 },
+        { id: 'missing-c', position: -2500 }
+    ]);
+});
+
+test('a widget capture error keeps the stored reply and reports a redacted DOM and trace', async t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const turn = document.querySelector('[data-message-author-role="assistant"]');
+    turn.dataset.messageId = 'd2';
+    turn.innerHTML = '<div data-d-component="card"><img src="https://images.example/private.png"><p>Private title</p></div>';
+    turn.cloneNode = function failingClone() {
+        throw new TypeError('Private exception text');
+    };
+    dom.window.fetch = chatGptBackendStub({ payload: dilPayload('Stored fallback') }).fetch;
+
+    const result = await engine.exportConversationFull({
+        document, scroll: false, awaitStreaming: false, download: false, notify: false
+    });
+    assert.equal(result.conversation.complete, false);
+    assert.equal(result.conversation.messages[1].content, 'Stored fallback');
+    const report = result.content.match(/```text\n([\s\S]+?)\n```/)[1];
+    assert.match(report, /Widget capture threw an error/);
+    assert.match(report, /TypeError → .*failingClone:\d+:\d+/);
+    assert.match(report, /<img src="\[redacted\]">/);
+    assert.doesNotMatch(report, /Private|Stored fallback|https?:|\/home\//);
+});
+
 test('messages sharing a long opening are both kept', () => {
     // Dedupe used to key on the first 160 characters, so a conversation of
     // redrafts — every one opening with the same letter boilerplate — lost all
@@ -3222,7 +3817,9 @@ test('full extraction sweeps a column-reverse scroller from its newest message u
 // column-reverse scroller that opens on the newest messages and loads older
 // history in batches, only while the view is held at the top, with pauses
 // between batches. History is prepended above, so nothing below moves.
-function installLazyHistory(window, totalMessages, { batch, gaps }) {
+function installLazyHistory(window, totalMessages, {
+    batch, gaps, withWidgets = false, holdOlderEdge = false, earlyShellIndex, stallBeforeOlderEdge = false
+}) {
     const { document } = window;
     const scroller = document.createElement('div');
     scroller.style.overflowY = 'auto';
@@ -3246,7 +3843,9 @@ function installLazyHistory(window, totalMessages, { batch, gaps }) {
             const message = document.createElement('div');
             message.setAttribute('data-message-author-role', i % 2 === 0 ? 'user' : 'assistant');
             message.setAttribute('data-message-id', `msg-${i}`);
-            message.innerHTML = `<p>Message number ${i} with enough body text to pass the export filters.</p>`;
+            message.innerHTML = withWidgets && i % 2
+                ? `<div data-d-component="card"><img alt="Marley album ${i}" src="https://images.example/marley-${i}.png"></div>`
+                : `<p>Message number ${i} with enough body text to pass the export filters.</p>`;
             message.getBoundingClientRect = () => ({ top: topOf(i), bottom: topOf(i) + MESSAGE_HEIGHT, height: MESSAGE_HEIGHT, left: 0, right: 100, width: 100 });
             nodes.set(i, message);
         }
@@ -3257,6 +3856,17 @@ function installLazyHistory(window, totalMessages, { batch, gaps }) {
         while (scroller.firstChild) scroller.removeChild(scroller.firstChild);
         for (let i = oldestLoaded; i < totalMessages; i++) {
             if (topOf(i) < CLIENT_HEIGHT && topOf(i) + MESSAGE_HEIGHT > 0) scroller.appendChild(nodeFor(i));
+        }
+        if (earlyShellIndex !== undefined && oldestLoaded > earlyShellIndex) {
+            const shell = document.createElement('div');
+            shell.dataset.messageAuthorRole = 'assistant';
+            shell.dataset.messageId = `msg-${earlyShellIndex}`;
+            shell.textContent = 'Waiting for the Marley widget to mount';
+            scroller.prepend(shell);
+        }
+        if (holdOlderEdge && scrollTop > -travel() && loading) {
+            window.clearTimeout(loading);
+            loading = null;
         }
         if (oldestLoaded > 0 && scrollTop <= -travel() && !loading) {
             loading = window.setTimeout(() => {
@@ -3273,6 +3883,8 @@ function installLazyHistory(window, totalMessages, { batch, gaps }) {
     Object.defineProperty(scroller, 'scrollTop', {
         get: () => scrollTop,
         set(value) {
+            // Model a virtualizer that stalls on a relative step past the loading edge.
+            if (stallBeforeOlderEdge && oldestLoaded > 0 && value < -travel() && scrollTop > -travel()) return;
             scrollTop = Math.max(-travel(), Math.min(value, 0));
             render();
         }
@@ -3280,6 +3892,37 @@ function installLazyHistory(window, totalMessages, { batch, gaps }) {
     render();
     return { scroller, loads };
 }
+
+test('a placeholder for the oldest widget does not prevent retrying older history', async t => {
+    const dom = new JSDOM('<!doctype html><title>Marley archive</title><body></body>', {
+        url: 'https://chatgpt.com/c/marley-archive', pretendToBeVisual: true
+    });
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const ids = Array.from({ length: 14 }, (_, index) => `msg-${index}`);
+    const payload = payloadWithMessages(ids);
+    for (const id of ids.filter((id, index) => index % 2)) {
+        payload.mapping[`node-${id}`].message.metadata = { model_dil_v2: { fallbackMarkdown: 'Stored Marley album notes' } };
+    }
+    dom.window.fetch = chatGptBackendStub({ payload }).fetch;
+    const { scroller, loads } = installLazyHistory(dom.window, ids.length, {
+        batch: 6, gaps: [80], withWidgets: true, holdOlderEdge: true, earlyShellIndex: 1, stallBeforeOlderEdge: true
+    });
+    let done;
+    const result = await engine.extractConversationFull({
+        document, scrollDelay: 30, renderQuiet: 0, historyWait: 120, awaitStreaming: false,
+        onProgress: event => { if (event.phase === 'done') done = event; }
+    });
+    assert.equal(result.complete, true, JSON.stringify(result.missingWidgetSnapshots?.map(({ branchPosition, reason }) => [branchPosition, reason])));
+    assert.equal(done.firstScanReachedOlderEdge, false);
+    assert.equal(done.olderHistoryRetry, true);
+    assert.ok(done.olderHistoryLoads > 0);
+    assert.deepEqual(loads, [8, 2]);
+    for (const index of [1, 3, 5, 7, 9, 11, 13]) {
+        assert.ok(result.messages[index].content.includes(`![Marley album ${index}](https://images.example/marley-${index}.png)`));
+    }
+    assert.equal(scroller.scrollTop, 0);
+});
 
 test('a turn that never fills in costs a second look only while it is on screen', async () => {
     // Every turn pending anywhere used to make every later step wait twice;
