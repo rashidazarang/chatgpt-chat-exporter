@@ -5279,6 +5279,7 @@
             const pendingKeys = new Set();
             let messageSelector = null;
             const inspectedAssistants = new Set();
+            const matchedAssistantTurns = new Set();
             const assistantOrder = new Map(Array.from(options.assistantIds || [], (id, index) => [id, index]));
             const layoutBounds = (node, scroller) => {
                 if (!node || !scroller.contains(node)) return null;
@@ -5330,6 +5331,7 @@
                             }
                         }
                         if (!interfaceId) return;
+                        matchedAssistantTurns.add(interfaceId);
                         oldestObservedAssistant = Math.min(oldestObservedAssistant, assistantOrder.get(interfaceId));
                         const scroller = state.container;
                         if (scroller) {
@@ -5853,6 +5855,7 @@
                         widgetScanEvidence: {
                             selector: messageSelector,
                             matchedAssistants: inspectedAssistants.size, eligibleAssistants: options.assistantIds.size,
+                            matchedAssistantTurns: matchedAssistantTurns.size,
                             capturedWidgets: state.renderedInterfaces.size, widgetSample, assistantSample,
                             fixtureSamples: [...fixtureSamples.values()], scrollSteps, retriedWidgetScan,
                             viewportHeight: container?.clientHeight, widgetRetrySteps, targetedWidgetRanges,
@@ -6170,7 +6173,7 @@
                 ] : []),
                 ...(scan.widgetRecoveryGrace ? [`Extra time for productive widget recovery: ${scan.widgetRecoveryGrace / 1000}s`] : []),
                 `DOM selector: ${scan.selector || '(none matched)'}`,
-                `Assistant records inspected by widget DOM scan: ${scan.matchedAssistants} of ${scan.eligibleAssistants}`,
+                `Assistant turns matched by widget DOM scan: ${scan.matchedAssistantTurns ?? scan.matchedAssistants} of ${scan.eligibleAssistants}`,
                 `Widget snapshot coverage: ${missing.length ? 'incomplete' : 'complete'}; ${snapshots} ${snapshots === 1 ? 'snapshot' : 'snapshots'} captured; ${missing.length} known ${missing.length === 1 ? 'snapshot' : 'snapshots'} missing`,
                 `Widget content sources: DOM snapshots ${recovery.domSnapshot || 0}; stored interface source ${recovery.storedInterfaceSource || 0}; stored fallback ${recovery.storedFallback || 0}; unavailable ${recovery.unavailable || 0}`,
                 ...(scan.metadataOnly ? [`Metadata-only records excluded from widget coverage: ${scan.metadataOnly} (no final reply or recoverable widget source)`] : []),

@@ -3497,7 +3497,7 @@ test('Markdown keeps images from mounted and off-screen widgets whose stored rep
     assert.match(report, /Messages exported: 8 of 8/);
     assert.match(report, /Payload message coverage: complete; 0 messages unreached; unfinished response: no; unresolved reports: 0/);
     assert.match(report, /Scroll scan: disabled/);
-    assert.match(report, /Assistant records inspected by widget DOM scan: 1 of 4/);
+    assert.match(report, /Assistant turns matched by widget DOM scan: 2 of 4/);
     assert.match(report, /Widget snapshot coverage: incomplete; 1 snapshot captured; 2 known snapshots missing/);
     assert.match(report, /Widget content sources: DOM snapshots 1; stored interface source 0; stored fallback 0; unavailable 2/);
     assert.match(report, /Missing widget snapshots: 2/);
@@ -3551,6 +3551,7 @@ test('widget diagnostics distinguish stored interface source recovery from fallb
     });
     assert.equal(result.conversation.complete, false, 'a missing DOM snapshot remains a widget fidelity warning');
     assert.equal(result.conversation.widgetRecoverySummary.storedInterfaceSource, 1);
+    assert.equal(result.conversation.widgetScanEvidence.matchedAssistantTurns, 1);
     assert.equal(result.conversation.missingWidgetSnapshots[0].recoverySource, 'stored interface source');
     assert.match(result.content, /Widget content sources: DOM snapshots 0; stored interface source 1; stored fallback 0; unavailable 0/);
     assert.match(result.content, /Widget content source used: stored interface source/);
