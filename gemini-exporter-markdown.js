@@ -861,7 +861,7 @@
                     Math.floor(limit(options.imageRasterizationAttempts, DEFAULT_IMAGE_RASTERIZATION_ATTEMPTS)))),
                 rasterizationRetryDelayMs: Math.min(2000, Math.max(0,
                     Math.floor(limit(options.imageRasterizationRetryDelayMs, DEFAULT_IMAGE_RASTERIZATION_RETRY_DELAY_MS)))),
-                imageReport: { observed: 0, embedded: 0, sourceLinks: 0, loadFailures: 0, captureFailures: 0, unavailable: 0, notExported: 0, entries: [] }
+                imageReport: { observed: 0, embedded: 0, inlineSvg: 0, sourceLinks: 0, loadFailures: 0, captureFailures: 0, unavailable: 0, notExported: 0, entries: [] }
             };
         }
 
@@ -887,7 +887,7 @@
 
         function copyImageReport(budget) {
             const report = budget?.imageReport || {
-                observed: 0, embedded: 0, sourceLinks: 0, loadFailures: 0,
+                observed: 0, embedded: 0, inlineSvg: 0, sourceLinks: 0, loadFailures: 0,
                 captureFailures: 0, unavailable: 0, notExported: 0, entries: []
             };
             return { ...report, entries: [...(report.entries || [])] };
@@ -1000,7 +1000,7 @@
             if (matches(element, 'img[data-d-component="svg"]') &&
                 direct.length <= MAX_WIDGET_SVG_LENGTH && direct.length <= maxBytes && WIDGET_SVG_PREFIX.test(direct)) {
                 budget.remaining -= direct.length;
-                finishImageReport(budget, diagnostic, 'embedded', 'Inline SVG retained as image data.');
+                finishImageReport(budget, diagnostic, 'inlineSvg', 'Inline SVG retained as image data.');
                 return direct;
             }
             // Re-drawing a blob image through a canvas as PNG made a 1.7 MB
@@ -6328,27 +6328,41 @@
 
         function imageReportSummary(report) {
             if (!report || report.observed === 0) return '';
-            return `${report.observed} inspected; ${report.embedded} embedded; ${report.sourceLinks} source links (not attached); ` +
+            return `${report.observed} inspected; ${report.embedded} raster images embedded; ${report.inlineSvg || 0} inline SVGs; ` +
+                `${report.sourceLinks} source links (not attached); ` +
                 `${report.unavailable} unavailable; ${report.notExported || 0} not present in exported content; ` +
                 `${report.loadFailures} load failure(s); ${report.captureFailures} capture failure(s)`;
         }
 
         function imageDiagnosticReport(conversation, format, bundledImages) {
             const report = conversation.imageReport || {};
-            const entries = (report.entries || []).filter(entry => entry.outcome !== 'embedded');
+            const entries = (report.entries || []).filter(entry => !['embedded', 'inlineSvg'].includes(entry.outcome));
+            const grouped = new Map();
+            entries.forEach(entry => {
+                const key = `${entry.outcome || 'unknown'}\n${entry.reason || 'No further detail available.'}`;
+                const group = grouped.get(key) || { outcome: entry.outcome || 'unknown', reason: entry.reason || 'No further detail available.', indexes: [] };
+                group.indexes.push(entry.index);
+                grouped.set(key, group);
+            });
             return [
                 `Chat Exporter ${conversation.version} · ${conversation.providerLabel} · ${format} · image report`,
                 `Images inspected: ${report.observed || 0}`,
-                `Embedded in Markdown: ${report.embedded || 0}`,
-                `Packaged image files: ${bundledImages}`,
+                `Raster images embedded in Markdown: ${report.embedded || 0}`,
+                `Inline SVG images retained in Markdown: ${report.inlineSvg || 0}`,
+                `Packaged raster image files: ${bundledImages}`,
                 `Source URLs retained (not attached): ${report.sourceLinks || 0}`,
                 `Unavailable: ${report.unavailable || 0}`,
                 `Detected but absent from exported content: ${report.notExported || 0}`,
                 `Load failures: ${report.loadFailures || 0}`,
                 `Capture failures: ${report.captureFailures || 0}`,
+                'Only raster image data is packaged beside Markdown. Inline SVGs remain in the Markdown; source URLs cannot be packaged when the browser blocks pixel access.',
                 'Source URLs, image descriptions, and conversation content are omitted from this report.',
-                ...(entries.length ? ['', 'Images not embedded:'] : []),
-                ...entries.map(entry => `- Image ${entry.index}: ${entry.outcome}; ${entry.reason || 'No further detail available.'}`)
+                ...(grouped.size ? ['', 'Non-embedded image outcomes (matching reasons grouped):'] : []),
+                ...[...grouped.values()].map(group => {
+                    const indexes = group.indexes.slice(0, 8).join(', ');
+                    const more = group.indexes.length > 8 ? `, and ${group.indexes.length - 8} more` : '';
+                    return `- ${group.indexes.length} image(s) [${indexes}${more}]: ${group.outcome}; ${group.reason}`;
+                })
             ].join('\n');
         }
 
@@ -7099,7 +7113,10 @@
             // where the reader will see it.
             const widgetDebug = conversation.widgetDebug ? widgetDebugArtifacts(conversation, format) : null;
             const imageReport = conversation.imageReport;
-            const hasImageIssues = Boolean(imageReport && imageReport.observed > imageReport.embedded);
+            const hasImageIssues = Boolean(imageReport && (
+                imageReport.sourceLinks || imageReport.unavailable || imageReport.notExported ||
+                ((imageReport.inlineSvg || 0) > 0 && bundledImageCount === 0)
+            ));
             if (hasImageIssues) {
                 const report = imageDiagnosticReport(conversation, format, bundledImageCount);
                 console.warn(`[Chat Exporter] Image export report:\n${report}`);
