@@ -4572,17 +4572,36 @@
             const recaps = payloadReasoningRecaps(entries, true);
             const messages = [];
             const imageBudget = options.imageBudget;
-            const rendered = mainEntries.map(entry => ({
-                entry,
-                message: payloadMessageToExport(entry, provider.assistantName, format, doc, {
-                    allowEmpty: true,
-                    preferInterfaceSource: options.interfaceIds?.has(String(entry.message.id || entry.nodeId)) &&
-                        !options.renderedInterfaces?.has(String(entry.message.id || entry.nodeId)) &&
-                        mayHoldDilSource(payloadContentText(entry.message.content)) &&
-                        parseDil(payloadContentText(entry.message.content)).evidence
-                }),
-                descriptors: payloadAttachmentDescriptors(payloadRenderableMessage(entry.message))
-            })).filter(item => item.message);
+            const rendered = mainEntries.map(entry => {
+                const id = String(entry.message.id || entry.nodeId);
+                const snapshot = options.renderedInterfaces?.get(id);
+                const interfaceMarked = options.interfaceIds?.has(id);
+                const source = payloadContentText(entry.message.content);
+                const parsedSource = interfaceMarked && !snapshot && mayHoldDilSource(source) ? parseDil(source) : null;
+                const preferInterfaceSource = Boolean(interfaceMarked && parsedSource?.evidence);
+                const fallbackAvailable = Boolean(dilFallbackMarkdown(entry.message));
+                const hasWidget = Boolean(snapshot || interfaceMarked || parsedSource?.evidence);
+                const recoverySource = !hasWidget ? '' : snapshot ? 'DOM snapshot' :
+                    preferInterfaceSource ? 'stored interface source' : fallbackAvailable ? 'stored fallback' : 'unavailable';
+                return {
+                    entry, id, recoverySource,
+                    message: payloadMessageToExport(entry, provider.assistantName, format, doc, {
+                        allowEmpty: true, preferInterfaceSource
+                    }),
+                    descriptors: payloadAttachmentDescriptors(payloadRenderableMessage(entry.message))
+                };
+            }).filter(item => item.message);
+            const widgetRecoverySummary = { domSnapshot: 0, storedInterfaceSource: 0, storedFallback: 0, unavailable: 0 };
+            const recoveryKey = {
+                'DOM snapshot': 'domSnapshot', 'stored interface source': 'storedInterfaceSource',
+                'stored fallback': 'storedFallback', unavailable: 'unavailable'
+            };
+            const recoveryByMessage = new Map();
+            for (const item of rendered) {
+                if (!item.recoverySource) continue;
+                widgetRecoverySummary[recoveryKey[item.recoverySource]]++;
+                recoveryByMessage.set(item.id, item.recoverySource);
+            }
             const images = rendered.reduce((count, item) =>
                 count + item.descriptors.filter(descriptor => descriptor.kind === 'image').length, 0);
             const exportedEntries = new Map();
@@ -4590,8 +4609,8 @@
             const imageOptions = { ...options, metadataDeadline: attachmentDeadline(doc, options, images, options.outerDeadline) };
             let imagesRead = 0;
 
-            for (const { entry, message, descriptors } of rendered) {
-                const snapshot = options.renderedInterfaces?.get(String(entry.message.id || entry.nodeId));
+            for (const { entry, id, message, descriptors } of rendered) {
+                const snapshot = options.renderedInterfaces?.get(id);
                 if (snapshot) {
                     message.content = mergeRenderedInterface(message.content, snapshot);
                 }
@@ -4698,6 +4717,7 @@
                         ...issue, branchPosition: index + 1, messageNumber,
                         metadataKeys, hasFallback: Boolean(dilFallbackMarkdown(stored)), sourceLength: source.length,
                         hasInterfaceSource: Boolean(parsed?.evidence),
+                        recoverySource: recoveryByMessage.get(String(stored.id || entry.nodeId)) || 'unavailable',
                         reproSource: parsed?.evidence ? widgetReproSource(parsed.nodes) : '',
                         ...(options.widgetDebugEntries && options.redactWidgetDebug === false ? {
                             debugSource: parsed?.evidence ? source : '',
@@ -4707,6 +4727,7 @@
                 });
                 conversation.widgetScanStatus = options.widgetScanStatus;
                 conversation.widgetScanEvidence = { ...options.widgetScanEvidence, metadataOnly };
+                conversation.widgetRecoverySummary = widgetRecoverySummary;
                 if (conversation.missingWidgetSnapshots.length) conversation.complete = false;
             }
 
@@ -5249,6 +5270,16 @@
                 const rect = node.getBoundingClientRect();
                 return rect.height > 0 || rect.width > 0 ? rect : null;
             };
+            const liveScrollPosition = (scope, scroller, range) => {
+                const bounds = layoutBounds(scope, scroller) || layoutBounds(scope?.closest?.('[data-turn-key]'), scroller) ||
+                    layoutBounds(scope?.querySelector?.('[data-d-direction]'), scroller) ||
+                    layoutBounds(scope?.firstElementChild, scroller);
+                if (!bounds) return undefined;
+                const viewportTop = scroller === doc.scrollingElement || scroller === doc.documentElement
+                    ? 0 : scroller.getBoundingClientRect().top + scroller.clientTop;
+                const position = scroller.scrollTop + bounds.top - viewportTop;
+                return Number.isFinite(position) && position >= range.top && position <= range.bottom ? position : undefined;
+            };
             let oldestObservedAssistant = Infinity;
             const widgetScrollAnchors = new Map();
             const visibleWidgetTurns = new Set();
@@ -5304,8 +5335,11 @@
                         if (!assistantSample) assistantSample = widgetDiagnosticMarkup(scope);
                         if (options.interfaceIds.has(interfaceId) || hasWidget) {
                             const previous = reachedWidgetTurns.get(interfaceId);
-                            if (!previous || (hasWidget && !previous.hasWidget)) {
-                                reachedWidgetTurns.set(interfaceId, { hasWidget, markup: widgetDiagnosticMarkup(scope), scope });
+                            if (!previous || !previous.hasWidget) {
+                                reachedWidgetTurns.set(interfaceId, {
+                                    hasWidget: Boolean(previous?.hasWidget || hasWidget),
+                                    markup: widgetDiagnosticMarkup(scope), scope
+                                });
                             }
                             if (hasWidget) {
                                 const widget = [scope, ...queryAll(scope, INTERFACE_ROOT_SELECTOR)]
@@ -5657,7 +5691,11 @@
                 };
                 for (const id of retryKnownTurns ? options.recoveryInterfaceIds : []) {
                     if (state.renderedInterfaces.has(id) || !reachedWidgetTurns.has(id)) continue;
-                    const position = widgetScrollAnchors.get(id);
+                    // A cached scrollTop can drift when nearby widgets hydrate.
+                    // Recompute from the still-mounted message when possible, and
+                    // retain the saved anchor for virtualized or detached turns.
+                    const position = liveScrollPosition(reachedWidgetTurns.get(id)?.scope, scroller, range) ??
+                        widgetScrollAnchors.get(id);
                     if (position === undefined || position < range.top || position > range.bottom) continue;
                     if (!(await revisit(position, [id]))) return reattach(scroller) || scroller;
                     directlyRevisitedWidgets++;
@@ -6098,9 +6136,12 @@
             const missing = conversation.missingWidgetSnapshots;
             if (!missing?.length) return '';
             const scan = conversation.widgetScanEvidence;
+            const recovery = conversation.widgetRecoverySummary || {};
+            const snapshots = scan.capturedWidgets;
             return [
                 `Chat Exporter ${conversation.version} · ${conversation.providerLabel} · ${format}`,
                 `Messages exported: ${conversation.messages.length} of ${conversation.expectedMessages}`,
+                `Payload message coverage: ${conversation.unreachedMessages === 0 && !conversation.unfinishedMessages && !conversation.unresolvedReports ? 'complete' : 'incomplete'}; ${conversation.unreachedMessages} messages unreached; unfinished response: ${conversation.unfinishedMessages ? 'yes' : 'no'}; unresolved reports: ${conversation.unresolvedReports}`,
                 `Scroll scan: ${conversation.widgetScanStatus}`,
                 `Scroll steps: ${scan.scrollSteps}; viewport height: ${scan.viewportHeight ?? 'unknown'} px; widget retry pass: ${scan.retriedWidgetScan ? 'yes' : 'no'}`,
                 ...(scan.retriedWidgetScan ? [
@@ -6114,13 +6155,15 @@
                 ] : []),
                 ...(scan.widgetRecoveryGrace ? [`Extra time for productive widget recovery: ${scan.widgetRecoveryGrace / 1000}s`] : []),
                 `DOM selector: ${scan.selector || '(none matched)'}`,
-                `Assistant records inspected: ${scan.matchedAssistants} of ${scan.eligibleAssistants}`,
-                `Widget snapshots captured: ${scan.capturedWidgets}`,
-                ...(scan.metadataOnly ? [`Unmatched records with widget metadata only and no standalone export: ${scan.metadataOnly}`] : []),
+                `Assistant records inspected by widget DOM scan: ${scan.matchedAssistants} of ${scan.eligibleAssistants}`,
+                `Widget snapshot coverage: ${missing.length ? 'incomplete' : 'complete'}; ${snapshots} ${snapshots === 1 ? 'snapshot' : 'snapshots'} captured; ${missing.length} known ${missing.length === 1 ? 'snapshot' : 'snapshots'} missing`,
+                `Widget content sources: DOM snapshots ${recovery.domSnapshot || 0}; stored interface source ${recovery.storedInterfaceSource || 0}; stored fallback ${recovery.storedFallback || 0}; unavailable ${recovery.unavailable || 0}`,
+                ...(scan.metadataOnly ? [`Metadata-only records excluded from widget coverage: ${scan.metadataOnly} (no final reply or recoverable widget source)`] : []),
                 `Missing widget snapshots: ${missing.length}`,
-                ...missing.flatMap(({ branchPosition, messageNumber, reason, metadataKeys, hasFallback, sourceLength, hasInterfaceSource, markup, trace, waitedForWidget }) => [
+                ...missing.flatMap(({ branchPosition, messageNumber, reason, metadataKeys, hasFallback, sourceLength, hasInterfaceSource, recoverySource, markup, trace, waitedForWidget }) => [
                     `- Stored branch position ${branchPosition}${messageNumber ? ` (exported message ${messageNumber})` : ''}: ${reason}.`,
                     `  Payload: ${metadataKeys.join(', ') || 'no widget metadata key'}; fallback ${hasFallback ? 'present' : 'absent'}; ${sourceLength} source characters; interface markup ${hasInterfaceSource ? 'detected' : 'not detected'}.`,
+                    `  Widget content source used: ${recoverySource}.`,
                     ...(messageNumber ? [] : ['  This stored record had no standalone message in the export.']),
                     ...(waitedForWidget ? ['  Targeted retry waited for this widget in the viewport.'] : []),
                     ...(trace ? [`  Capture trace (file paths and error text omitted): ${trace}`] : []),

@@ -3495,10 +3495,15 @@ test('Markdown keeps images from mounted and off-screen widgets whose stored rep
     assert.match(partial.content, /this export may be incomplete/);
     const report = partial.content.match(/```text\n([\s\S]+?)\n```/)[1];
     assert.match(report, /Messages exported: 8 of 8/);
+    assert.match(report, /Payload message coverage: complete; 0 messages unreached; unfinished response: no; unresolved reports: 0/);
     assert.match(report, /Scroll scan: disabled/);
+    assert.match(report, /Assistant records inspected by widget DOM scan: 1 of 4/);
+    assert.match(report, /Widget snapshot coverage: incomplete; 1 snapshot captured; 2 known snapshots missing/);
+    assert.match(report, /Widget content sources: DOM snapshots 1; stored interface source 0; stored fallback 0; unavailable 2/);
     assert.match(report, /Missing widget snapshots: 2/);
     assert.match(report, /Stored branch position 4 \(exported message 4\): Matching turn was reached but no widget was visible/);
     assert.match(report, /Stored branch position 8 \(exported message 8\): Matching turn was not reached/);
+    assert.match(report, /Widget content source used: unavailable/);
     assert.match(report, /Payload: model_dil_v2; fallback absent; \d+ source characters; interface markup not detected/);
     assert.match(report, /Redacted DOM: <div data-message-id="\[redacted\]" data-message-author-role="assistant"><p><\/p><\/div>/);
     assert.match(report, /Reference widget DOM from the same scan \(redacted\):.*data-d-component="card"/);
@@ -3529,6 +3534,42 @@ test('Markdown keeps images from mounted and off-screen widgets whose stored rep
     assert.equal(metadataOnly.complete, true);
     assert.equal(metadataOnly.widgetScanEvidence.metadataOnly, 1);
     assert.deepEqual(metadataOnly.missingWidgetSnapshots, []);
+});
+
+test('widget diagnostics distinguish stored interface source recovery from fallback', async t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const turn = dom.window.document.querySelector('[data-message-author-role="assistant"]');
+    turn.dataset.messageId = 'd2';
+    const payload = dilPayload('<card gap={3}><caption>Recovered widget title</caption></card>', {
+        model_dil_v2: { fallbackMarkdown: 'Stored widget fallback' }
+    });
+    dom.window.fetch = chatGptBackendStub({ payload }).fetch;
+
+    const result = await engine.exportConversationFull({
+        document: dom.window.document, scroll: false, awaitStreaming: false, download: false, notify: false, debugWidgets: true
+    });
+    assert.equal(result.conversation.complete, false, 'a missing DOM snapshot remains a widget fidelity warning');
+    assert.equal(result.conversation.widgetRecoverySummary.storedInterfaceSource, 1);
+    assert.equal(result.conversation.missingWidgetSnapshots[0].recoverySource, 'stored interface source');
+    assert.match(result.content, /Widget content sources: DOM snapshots 0; stored interface source 1; stored fallback 0; unavailable 0/);
+    assert.match(result.content, /Widget content source used: stored interface source/);
+    assert.match(result.conversation.messages[1].content, /Recovered widget title/);
+
+    const fallbackDom = payloadDom();
+    t.after(() => fallbackDom.window.close());
+    fallbackDom.window.document.querySelector('[data-message-author-role="assistant"]').dataset.messageId = 'd2';
+    fallbackDom.window.fetch = chatGptBackendStub({ payload: dilPayload('Opaque widget data', {
+        model_dil_v2: { fallbackMarkdown: 'Stored widget fallback' }
+    }) }).fetch;
+    const fallback = await engine.exportConversationFull({
+        document: fallbackDom.window.document, scroll: false, awaitStreaming: false,
+        download: false, notify: false, debugWidgets: true
+    });
+    assert.equal(fallback.conversation.widgetRecoverySummary.storedFallback, 1);
+    assert.equal(fallback.conversation.missingWidgetSnapshots[0].recoverySource, 'stored fallback');
+    assert.match(fallback.content, /Widget content source used: stored fallback/);
+    assert.match(fallback.conversation.messages[1].content, /Stored widget fallback/);
 });
 
 test('widget recovery retains usable ranges after a turn reflows out of order', () => {

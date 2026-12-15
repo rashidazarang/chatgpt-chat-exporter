@@ -98,6 +98,17 @@ test('grid cards and carousel slides remain separate units with all rich content
     assert.equal((html.match(/class="widget-grid-item"/g) || []).length, 4);
 });
 
+test('named lists retain their accessible context without duplicating visible names', t => {
+    const { serialize } = page(t, `<div data-d-component="card">
+        <div role="list" aria-label="Recording details"><div role="listitem">Original format</div><div role="listitem">Stereo mix</div></div>
+        <div role="list" aria-label="Visible list name"><p>Visible list name</p><div role="listitem">One item</div></div>
+    </div>`);
+    const markdown = serialize();
+    assert.match(markdown, /\*\*Recording details\*\*[\s\S]*Original format[\s\S]*Stereo mix/);
+    assert.equal((markdown.match(/Visible list name/g) || []).length, 1);
+    assert.match(serialize('html'), /<p><strong>Recording details<\/strong><\/p>/);
+});
+
 test('plan features retain explicit icon meaning without guessing unlabeled icons', t => {
     const { serialize } = page(t, `<div data-d-component="grid"><div data-d-component="grid-item"><div data-d-component="card">
         <p><strong>Collector</strong></p><h1><strong>€6.50</strong></h1><span data-d-component="caption">Per session</span>
@@ -207,6 +218,7 @@ test('widget debug retains redacted accessibility evidence and matches ordinary 
     const ordinary = engine.exportConversation(options);
     const debug = engine.exportConversation({ ...options, debugWidgets: true });
     assert.equal(debug.content, ordinary.content);
+    assert.match(debug.widgetDebug.fixture, /Fixture redaction: enabled/);
     const fixture = new JSDOM(debug.widgetDebug.fixture);
     t.after(() => fixture.window.close());
     const markup = fixture.window.document.querySelector('article pre').textContent;
