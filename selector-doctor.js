@@ -894,7 +894,7 @@
             }
         }
 
-        function canvasDataUrl(element, budget) {
+        function canvasDataUrl(element, budget, status = null) {
             try {
                 const CanvasRenderingContext2D = element.ownerDocument?.defaultView?.CanvasRenderingContext2D;
                 if (typeof CanvasRenderingContext2D !== 'function') return '';
@@ -915,7 +915,10 @@
                 canvas.width = width;
                 canvas.height = height;
                 context.drawImage(element, 0, 0, width, height);
-                if (canvasLooksBlank(context, width, height)) return '';
+                if (canvasLooksBlank(context, width, height)) {
+                    if (status) status.blank = true;
+                    return '';
+                }
                 const value = canvas.toDataURL('image/png');
                 return isSafeEmbeddedImageSource(value, maxBytes) ? value : '';
             } catch (error) {
@@ -973,10 +976,18 @@
                 return token;
             }
             let embedded = isSafeEmbeddedImageSource(direct, maxBytes) ? direct : '';
-            if (!embedded && maxBytes > 0) embedded = canvasDataUrl(element, budget);
+            const rasterStatus = {};
+            if (!embedded && maxBytes > 0) embedded = canvasDataUrl(element, budget, rasterStatus);
             if (embedded) {
                 budget.remaining -= embeddedImageSize(embedded);
                 return embedded;
+            }
+            const imageNotReady = element.tagName?.toLowerCase() === 'img' &&
+                (!element.complete || !element.naturalWidth);
+            if ((rasterStatus.blank || imageNotReady) && budget.deferred && isSafeRemoteImageSource(direct)) {
+                const token = `${MARKER_PREFIX}MEDIA_${budget.deferred.size}__`;
+                budget.deferred.set(token, { url: direct, element, pendingRaster: true });
+                return token;
             }
             const resolved = String(element.src || direct).trim();
             return isSafeRemoteImageSource(resolved) ? resolved : '';
@@ -4372,8 +4383,34 @@
             }
         }
 
+        async function waitForImageDecode(image, win, timeout) {
+            if (typeof image?.decode !== 'function' || timeout <= 0) return;
+            let timer;
+            try {
+                await Promise.race([
+                    Promise.resolve().then(() => image.decode()).catch(() => {}),
+                    new Promise(resolve => { timer = win.setTimeout(resolve, timeout); })
+                ]);
+            } finally {
+                win.clearTimeout(timer);
+            }
+        }
+
+        async function retryImageRasterization(image, budget, win, timeout) {
+            const attempts = 3;
+            for (let attempt = 0; attempt < attempts; attempt++) {
+                const status = {};
+                const dataUrl = canvasDataUrl(image, budget, status);
+                if (dataUrl || !status.blank || attempt === attempts - 1) return dataUrl;
+                const remaining = timeout - (attempt * 100);
+                if (remaining <= 0) break;
+                await new Promise(resolve => win.setTimeout(resolve, Math.min(100, remaining)));
+            }
+            return '';
+        }
+
         // Embed deferred media that appears in the export. Blob bytes are read
-        // directly; an oversized inline SVG may still use the raster fallback.
+        // directly; blank remote-image captures wait for decode and retry.
         async function resolveDeferredMedia(messages, budget, doc, format, onImage, debugEntries) {
             const deferred = budget?.deferred;
             if (!deferred || deferred.size === 0) return;
@@ -4383,7 +4420,7 @@
             const tokens = Array.from(deferred.keys()).filter(token => messages.some(message => String(message.content).includes(token)));
             const resolved = new Map();
             for (const [index, token] of tokens.entries()) {
-                const { url, element, pendingSvg } = deferred.get(token);
+                const { url, element, pendingSvg, pendingRaster } = deferred.get(token);
                 const maxBytes = Math.min(budget.perImage, budget.remaining);
                 let dataUrl = '';
                 if (maxBytes > 0) {
@@ -4398,7 +4435,15 @@
                             dataUrl = bytesToDataUrl(response.body, mimeType, doc);
                         }
                     }
-                    if (!dataUrl) dataUrl = canvasDataUrl(element, budget);
+                    if (!dataUrl && pendingRaster) {
+                        const timeout = Math.min(METADATA_FETCH_TIMEOUT, until - now(win));
+                        await waitForImageDecode(element, win, timeout);
+                        if (directMediaSource(element) === url) {
+                            dataUrl = await retryImageRasterization(element, budget, win, Math.max(0, until - now(win)));
+                        }
+                    } else if (!dataUrl) {
+                        dataUrl = canvasDataUrl(element, budget);
+                    }
                 }
                 if (dataUrl) budget.remaining -= embeddedImageSize(dataUrl);
                 resolved.set(token, dataUrl);
