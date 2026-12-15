@@ -107,6 +107,8 @@
     const ATTACHMENT_MAX_DURATION = 180000;
     const MAX_EMBEDDED_IMAGE_BYTES = 20 * 1024 * 1024;
     const MAX_TOTAL_EMBEDDED_IMAGE_BYTES = 50 * 1024 * 1024;
+    const DEFAULT_IMAGE_RASTERIZATION_ATTEMPTS = 3;
+    const DEFAULT_IMAGE_RASTERIZATION_RETRY_DELAY_MS = 100;
 
     // ChatGPT's private API is reached through the page's own session. The
     // bearer token the app uses lives behind the session endpoint; the accounts
@@ -845,7 +847,11 @@
         return {
             remaining: limit(options.maxTotalEmbeddedImageBytes, MAX_TOTAL_EMBEDDED_IMAGE_BYTES),
             perImage: limit(options.maxEmbeddedImageBytes, MAX_EMBEDDED_IMAGE_BYTES),
-            maxPixels: limit(options.maxCanvasPixels, 16 * 1024 * 1024)
+            maxPixels: limit(options.maxCanvasPixels, 16 * 1024 * 1024),
+            rasterizationAttempts: Math.min(10, Math.max(1,
+                Math.floor(limit(options.imageRasterizationAttempts, DEFAULT_IMAGE_RASTERIZATION_ATTEMPTS)))),
+            rasterizationRetryDelayMs: Math.min(2000, Math.max(0,
+                Math.floor(limit(options.imageRasterizationRetryDelayMs, DEFAULT_IMAGE_RASTERIZATION_RETRY_DELAY_MS))))
         };
     }
 
@@ -4391,14 +4397,15 @@
     }
 
     async function retryImageRasterization(image, budget, win, timeout) {
-        const attempts = 3;
+        const attempts = budget.rasterizationAttempts;
+        const delayMs = budget.rasterizationRetryDelayMs;
         for (let attempt = 0; attempt < attempts; attempt++) {
             const status = {};
             const dataUrl = canvasDataUrl(image, budget, status);
             if (dataUrl || !status.blank || attempt === attempts - 1) return dataUrl;
-            const remaining = timeout - (attempt * 100);
+            const remaining = timeout - (attempt * delayMs);
             if (remaining <= 0) break;
-            await new Promise(resolve => win.setTimeout(resolve, Math.min(100, remaining)));
+            if (delayMs > 0) await new Promise(resolve => win.setTimeout(resolve, Math.min(delayMs, remaining)));
         }
         return '';
     }

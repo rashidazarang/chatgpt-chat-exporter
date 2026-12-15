@@ -2,11 +2,31 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const repoRoot = path.resolve(__dirname, '..');
-const engineSource = fs.readFileSync(path.join(repoRoot, 'src', 'extraction-engine.js'), 'utf8').trim();
+let engineSource = fs.readFileSync(path.join(repoRoot, 'src', 'extraction-engine.js'), 'utf8').trim();
 const userscriptUiSource = fs.readFileSync(path.join(repoRoot, 'src', 'userscript-ui.js'), 'utf8').trim();
 const progressOverlaySource = fs.readFileSync(path.join(repoRoot, 'src', 'progress-overlay.js'), 'utf8').trim();
 const { version } = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
 const checkOnly = process.argv.includes('--check');
+
+function integerEnvironmentValue(name, fallback, minimum, maximum) {
+    const raw = process.env[name];
+    if (raw === undefined || raw === '') return fallback;
+    if (!/^\d+$/.test(raw)) throw new Error(`${name} must be an integer from ${minimum} to ${maximum}.`);
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
+        throw new Error(`${name} must be an integer from ${minimum} to ${maximum}.`);
+    }
+    return value;
+}
+
+const rasterizationAttempts = integerEnvironmentValue('CHAT_EXPORTER_IMAGE_RASTERIZATION_ATTEMPTS', 3, 1, 10);
+const rasterizationRetryDelayMs = integerEnvironmentValue('CHAT_EXPORTER_IMAGE_RASTERIZATION_RETRY_DELAY_MS', 100, 0, 2000);
+engineSource = engineSource
+    .replace('const DEFAULT_IMAGE_RASTERIZATION_ATTEMPTS = 3;',
+        `const DEFAULT_IMAGE_RASTERIZATION_ATTEMPTS = ${rasterizationAttempts};`)
+    .replace('const DEFAULT_IMAGE_RASTERIZATION_RETRY_DELAY_MS = 100;',
+        `const DEFAULT_IMAGE_RASTERIZATION_RETRY_DELAY_MS = ${rasterizationRetryDelayMs};`);
+
 if (!engineSource.includes(`const ENGINE_VERSION = '${version}';`)) {
     throw new Error('ENGINE_VERSION must match package.json before building a release.');
 }
