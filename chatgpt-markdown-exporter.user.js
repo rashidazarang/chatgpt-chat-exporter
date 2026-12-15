@@ -61,6 +61,10 @@
         // Wall-clock cap on reading the page's own image files after a sweep.
         // They are local, so this only guards against a read that never returns.
         const PAGE_MEDIA_MAX_DURATION = 60000;
+        const IMAGE_SOURCE_WAIT = 250;
+        const IMAGE_SOURCE_RETRY_WAIT = 500;
+        const IMAGE_SOURCE_RETRY_STOPS = 24;
+        const IMAGE_SOURCE_RETRY_DURATION = 8000;
 
         // How long to watch the newest answer before deciding it has stopped
         // growing. Short enough not to be felt on an idle conversation.
@@ -869,11 +873,14 @@
                 remaining: limit(options.maxTotalEmbeddedImageBytes, MAX_TOTAL_EMBEDDED_IMAGE_BYTES),
                 perImage: limit(options.maxEmbeddedImageBytes, MAX_EMBEDDED_IMAGE_BYTES),
                 maxPixels: limit(options.maxCanvasPixels, 16 * 1024 * 1024),
+                unreadableCdnPaths: new Set(),
                 rasterizationAttempts: Math.min(10, Math.max(1,
                     Math.floor(limit(options.imageRasterizationAttempts, DEFAULT_IMAGE_RASTERIZATION_ATTEMPTS)))),
                 rasterizationRetryDelayMs: Math.min(2000, Math.max(0,
                     Math.floor(limit(options.imageRasterizationRetryDelayMs, DEFAULT_IMAGE_RASTERIZATION_RETRY_DELAY_MS)))),
-                imageReport: { observed: 0, embedded: 0, inlineSvg: 0, sourceLinks: 0, loadFailures: 0, captureFailures: 0, unavailable: 0, notExported: 0, entries: [] }
+                imageReport: { observed: 0, embedded: 0, sourceLinks: 0, loadFailures: 0, captureFailures: 0,
+                    unavailable: 0, notExported: 0, cdnReadFailures: 0, lateSources: 0, imageRevisitStops: 0,
+                    imageSourcesRecoveredOnRevisit: 0, entries: [], fixtureSamples: [] }
             };
         }
 
@@ -890,19 +897,23 @@
             if (report && Object.prototype.hasOwnProperty.call(report, outcome)) report[outcome]++;
         }
 
-        function finishImageReport(budget, entry, outcome, reason) {
+        function finishImageReport(budget, entry, outcome, reason, element) {
             if (!entry || entry.outcome !== 'pending') return;
             recordImageOutcome(budget, outcome);
             entry.outcome = outcome;
             entry.reason = reason;
+            const samples = budget.imageReport.fixtureSamples;
+            if (element && outcome !== 'embedded' && outcome !== 'notExported' && samples.length < 4 &&
+                !samples.some(sample => sample.reason === reason)) {
+                const scope = element.closest(INTERFACE_ROOT_SELECTOR) || element.closest('picture') || element;
+                samples.push({ index: entry.index, reason, markup: widgetReproMarkup(scope, `image-${entry.index}`, true) });
+            }
         }
 
         function copyImageReport(budget) {
-            const report = budget?.imageReport || {
-                observed: 0, embedded: 0, inlineSvg: 0, sourceLinks: 0, loadFailures: 0,
-                captureFailures: 0, unavailable: 0, notExported: 0, entries: []
-            };
-            return { ...report, entries: [...(report.entries || [])] };
+            const report = budget?.imageReport;
+            if (!report) return undefined;
+            return { ...report, entries: [...report.entries], fixtureSamples: [...report.fixtureSamples] };
         }
 
         function isSafeEmbeddedImageSource(source, maxBytes = MAX_EMBEDDED_IMAGE_BYTES) {
@@ -919,28 +930,13 @@
             }
         }
 
-        function canvasLooksBlank(context, width, height) {
-            if (typeof context?.getImageData !== 'function') return false;
+        function inlineImageCdnPath(source) {
             try {
-                // ChatGPT sometimes exposes image elements before their decoded
-                // pixels are ready. Drawing one of those images can succeed but
-                // produce an opaque black rectangle. Sample across the image and
-                // reject only canvases that are uniformly transparent or black.
-                let blankSamples = 0;
-                const sampleCount = 3;
-                for (let row = 0; row < sampleCount; row++) {
-                    for (let column = 0; column < sampleCount; column++) {
-                        const x = Math.min(width - 1, Math.floor((column + 0.5) * width / sampleCount));
-                        const y = Math.min(height - 1, Math.floor((row + 0.5) * height / sampleCount));
-                        const pixel = context.getImageData(x, y, 1, 1).data;
-                        if (pixel[3] < 8 || (pixel[0] <= 12 && pixel[1] <= 12 && pixel[2] <= 12)) blankSamples++;
-                    }
-                }
-                return blankSamples === sampleCount * sampleCount;
+                const url = new URL(source);
+                return url.origin === 'https://images.openai.com' && !url.username && !url.password
+                    ? /^\/static-rsc(?:-\d+)?\//.exec(url.pathname)?.[0] : undefined;
             } catch (error) {
-                // A tainted canvas cannot be inspected; canvasDataUrl will also
-                // fail to serialize it and the original remote URL remains usable.
-                return false;
+                return undefined;
             }
         }
 
@@ -965,26 +961,25 @@
                 canvas.width = width;
                 canvas.height = height;
                 context.drawImage(element, 0, 0, width, height);
-                if (canvasLooksBlank(context, width, height)) {
-                    if (status) status.blank = true;
-                    return '';
-                }
                 const value = canvas.toDataURL('image/png');
                 return isSafeEmbeddedImageSource(value, maxBytes) ? value : '';
             } catch (error) {
                 // Cross-origin images can taint a canvas. Their original HTTPS URL
                 // is still a useful fallback, while blob URLs are not portable.
-                if (status) status.failed = true;
+                if (status) status.tainted = error?.name === 'SecurityError';
                 return '';
             }
         }
 
         function directMediaSource(element) {
-            return String(
-                element.currentSrc ||
-                element.getAttribute?.('src') ||
-                element.getAttribute?.('data-src') || ''
-            ).trim();
+            const source = [element.currentSrc, element.getAttribute?.('src'), element.getAttribute?.('data-src')]
+                .map(value => value?.trim()).find(Boolean);
+            if (!source || /^[a-z][a-z\d+.-]*:/i.test(source)) return source || '';
+            try {
+                return new URL(source, element.ownerDocument.baseURI).href;
+            } catch (error) {
+                return '';
+            }
         }
 
         // The page's own copy of an image: for ChatGPT, the stored file itself.
@@ -997,89 +992,76 @@
             }
         }
 
-        // Stands in for media a page capture shows twice, such as a gallery's
-        // selected image and its thumbnail.
-        const DUPLICATE_MEDIA = Object.freeze({});
         const WIDGET_SVG_PREFIX = /^data:image\/svg\+xml(?:;charset=utf-8)?,/i;
         const MAX_WIDGET_SVG_LENGTH = 256_000;
 
-        function mediaSource(element, budget) {
+        function deferImage(budget, item) {
+            const token = `${MARKER_PREFIX}MEDIA_${budget.deferred.size}__`;
+            budget.deferred.set(token, item);
+            return token;
+        }
+
+        function mediaSource(element, budget, imageTurn) {
             const diagnostic = observeImage(budget);
             const direct = directMediaSource(element);
             const maxBytes = Math.min(budget.perImage, budget.remaining);
-            // Keep inline widget SVG as vector data. Rasterizing it through a
-            // canvas loses CSS/currentColor styling and can turn charts black.
-            if (matches(element, 'img[data-d-component="svg"]') &&
-                direct.length <= MAX_WIDGET_SVG_LENGTH && direct.length <= maxBytes && WIDGET_SVG_PREFIX.test(direct)) {
-                budget.remaining -= direct.length;
-                finishImageReport(budget, diagnostic, 'inlineSvg', 'Inline SVG retained as image data.');
-                return direct;
-            }
+            const imageNotReady = matches(element, 'img') && (!element.complete || !element.naturalWidth);
             // Re-drawing a blob image through a canvas as PNG made a 1.7 MB
             // generated image 2.3 MB, and 20 of them spent the whole image budget
             // before the uploads (verified live 2026-09-27). An export that can
             // wait reads the original bytes after the sweep instead; the blob
             // outlives the image being scrolled away.
-            const pendingSvg = matches(element, 'img[data-d-component="svg"]') &&
-                !element.naturalWidth && typeof element.decode === 'function' &&
-                direct.length <= MAX_WIDGET_SVG_LENGTH && WIDGET_SVG_PREFIX.test(direct);
-            if (budget.deferred && (pendingSvg || isPageBlob(direct, element))) {
-                const token = `${MARKER_PREFIX}MEDIA_${budget.deferred.size}__`;
-                budget.deferred.set(token, { url: direct, element, pendingSvg, diagnostic });
-                return token;
+            if (budget.deferred && isPageBlob(direct, element)) {
+                return deferImage(budget, { url: direct, element, diagnostic });
             }
             let embedded = isSafeEmbeddedImageSource(direct, maxBytes) ? direct : '';
-            const rasterStatus = {};
-            if (!embedded && maxBytes > 0) embedded = canvasDataUrl(element, budget, rasterStatus);
+            if (!embedded && maxBytes > 0 && !imageNotReady) embedded = canvasDataUrl(element, budget);
             if (embedded) {
                 budget.remaining -= embeddedImageSize(embedded);
                 finishImageReport(budget, diagnostic, 'embedded', 'Image bytes embedded.');
                 return embedded;
             }
-            const imageNotReady = element.tagName?.toLowerCase() === 'img' &&
-                (!element.complete || !element.naturalWidth);
-            const captureFailed = rasterStatus.blank || rasterStatus.failed || imageNotReady;
-            if (captureFailed && budget.deferred && isSafeRemoteImageSource(direct)) {
-                const token = `${MARKER_PREFIX}MEDIA_${budget.deferred.size}__`;
-                budget.deferred.set(token, { url: direct, element, pendingRaster: true, diagnostic });
-                return token;
+            const pendingSvg = matches(element, 'img') &&
+                direct.length <= MAX_WIDGET_SVG_LENGTH && WIDGET_SVG_PREFIX.test(direct);
+            if (budget.deferred && maxBytes > 0 && (pendingSvg || isSafeRemoteImageSource(direct))) {
+                return deferImage(budget, { url: direct, element, pendingSvg, diagnostic });
             }
-            const resolved = String(element.src || direct).trim();
-            if (isSafeRemoteImageSource(resolved)) {
+            if (budget.deferred && imageNotReady && !direct) {
+                const item = { url: '', element, diagnostic, ...imageTurn };
+                if (item.scroller) {
+                    item.position = imageScrollPosition(element, item.scroller);
+                    item.slot = imageSlot(element, item.root);
+                }
+                budget.pendingImageSources.add(item);
+                return deferImage(budget, item);
+            }
+            const captureFailed = maxBytes > 0 && !imageNotReady;
+            if (isSafeRemoteImageSource(direct)) {
                 finishImageReport(budget, diagnostic, 'sourceLinks', imageNotReady
                     ? 'Image was still loading; its source URL was retained.'
                     : captureFailed ? 'Canvas could not provide readable pixels; its source URL was retained.'
-                        : 'Image bytes were not embedded; its source URL was retained.');
+                        : 'Image bytes were not embedded; its source URL was retained.', element);
                 if (imageNotReady) recordImageOutcome(budget, 'loadFailures');
                 else if (captureFailed) recordImageOutcome(budget, 'captureFailures');
-                return resolved;
+                return direct;
             }
-            finishImageReport(budget, diagnostic, 'unavailable', 'No portable image bytes or safe source URL were available.');
+            const reason = !direct && imageNotReady ? 'The image element had no selected source.' :
+                imageNotReady ? 'The image did not decode and its source could not be exported.' :
+                    'No portable image bytes or safe source URL were available.';
+            finishImageReport(budget, diagnostic, 'unavailable', reason, element);
             if (imageNotReady) recordImageOutcome(budget, 'loadFailures');
             else if (captureFailed) recordImageOutcome(budget, 'captureFailures');
             return '';
         }
 
-        function annotateMediaSources(original, clone, budget) {
+        function annotateMediaSources(original, clone) {
             // Keep exporter annotations outside page-controlled attributes.
             const sources = new WeakMap();
             const originalMedia = queryAll(original, 'img, canvas');
             const clonedMedia = queryAll(clone, 'img, canvas');
-            // ChatGPT's image gallery shows the selected image large and again as
-            // a thumbnail, from the same blob (verified live 2026-09-27).
-            const blobs = new Set();
             originalMedia.forEach((element, index) => {
                 const cloneElement = clonedMedia[index];
-                if (!cloneElement) return;
-                const direct = directMediaSource(element);
-                if (/^blob:/i.test(direct)) {
-                    if (blobs.has(direct)) {
-                        sources.set(cloneElement, DUPLICATE_MEDIA);
-                        return;
-                    }
-                    blobs.add(direct);
-                }
-                sources.set(cloneElement, mediaSource(element, budget));
+                if (cloneElement) sources.set(cloneElement, element);
             });
             return sources;
         }
@@ -1162,17 +1144,31 @@
             return '';
         }
 
-        function processMedia(clone, format, replacements, mediaSources, debugNodes) {
+        function processMedia(clone, format, replacements, mediaSources, budget, debugNodes, pageImages, imageTurn) {
+            // A gallery can show the selected image and its thumbnail from one
+            // blob. Deduplicate after removing controls and hidden slides.
+            const blobs = new Set();
             queryAll(clone, 'img, canvas, video, audio').forEach(element => {
-                if (mediaSources.get(element) === DUPLICATE_MEDIA) {
-                    element.remove();
-                    return;
-                }
+                const original = mediaSources.get(element);
                 const tag = element.tagName.toLowerCase();
                 const graphicText = svgImageLabel(element);
                 const graphic = matches(element, 'img[data-d-component="svg"]');
                 const contextLabel = graphic ? widgetGraphicContext(element) : '';
                 const alt = normalizeWhitespace(element.getAttribute('alt') || element.getAttribute('aria-label') || element.getAttribute('title') || graphicText || contextLabel);
+                const link = element.closest('a[href]');
+                if (tag === 'img' && element.getAttribute('alt') === '' && !alt && link &&
+                    !isUnsafeHref(link.href) && normalizeWhitespace(link.textContent)) {
+                    element.remove();
+                    return;
+                }
+                const direct = original && directMediaSource(original);
+                if (/^blob:/i.test(direct)) {
+                    if (blobs.has(direct)) {
+                        element.remove();
+                        return;
+                    }
+                    blobs.add(direct);
+                }
                 const label = tag === 'img' && alt ? `[Image: ${format === 'markdown' ? escapeMarkdownLinkText(sanitizeHtml(alt)) : alt}]` :
                     tag === 'img' ? '[Image]' :
                     tag === 'canvas' ? '[Canvas or chart]' :
@@ -1180,7 +1176,7 @@
                     tag === 'audio' ? '[Audio]' :
                     '[Media]';
 
-                const source = (tag === 'img' || tag === 'canvas') ? (mediaSources.get(element) || '') : '';
+                const source = original ? mediaSource(original, budget, imageTurn) : '';
                 const imageAlt = alt || (tag === 'canvas' ? 'Canvas or chart' : 'Image');
 
                 let replacement = format === 'markdown' ?
@@ -1188,6 +1184,7 @@
                     addReplacement(replacements, source ?
                         `<img class="exported-media" src="${sanitizeHtml(source)}" alt="${sanitizeHtml(imageAlt)}">` :
                         `<span class="media-placeholder">${sanitizeHtml(label)}</span>`);
+                if (source && format === 'markdown') pageImages?.add(replacement);
                 // Text within a graphic should remain available when images are
                 // disabled or a Markdown reader cannot render the image format.
                 if (graphic && graphicText && !element.closest('a, pre, code, figure')) {
@@ -1208,7 +1205,7 @@
         // Markdown this pass generated for media sitting inside a link. Media is
         // processed first, so by the time a link is serialized its text already
         // contains `![alt](src)` or a `[Image: name]` placeholder.
-        const GENERATED_IMAGE_MARKDOWN = /!\[[^\]]*\]\([^)]*\)/g;
+        const GENERATED_IMAGE_MARKDOWN = /!\[(?:\\.|[^\]\\])*\]\([^)]*\)/g;
         const GENERATED_MEDIA_PLACEHOLDER = /\[(?:Image|Canvas or chart|Video|Audio|Media)(?::[^\]]*)?\]/g;
 
         // ChatGPT's inline citations are a favicon plus a label inside one link.
@@ -1223,10 +1220,11 @@
                 raw.replace(GENERATED_IMAGE_MARKDOWN, ' ').replace(GENERATED_MEDIA_PLACEHOLDER, ' ')
             );
 
-            if (label) return `[${escapeMarkdownLinkText(label)}](${escapeMarkdownUrl(href)})`;
+            if (label) return `[${escapeMarkdownLinkText(label)}](${escapeMarkdownUrl(href)})` +
+                (images.length ? ` ${images.join(' ')}` : '');
             // Nothing but an image: nest it properly rather than escaping our own
             // syntax, so the picture survives and the link still works.
-            if (images.length > 0) return `[${images[0]}](${escapeMarkdownUrl(href)})`;
+            if (images.length > 0) return images.map(image => `[${image}](${escapeMarkdownUrl(href)})`).join(' ');
             return `[${escapeMarkdownLinkText(href)}](${escapeMarkdownUrl(href)})`;
         }
 
@@ -2181,7 +2179,8 @@
             };
 
             annotatePreWrapElements(element, clone);
-            const mediaSources = annotateMediaSources(element, clone, options.imageBudget || createImageBudget(options));
+            const imageBudget = options.imageBudget || createImageBudget(options);
+            const mediaSources = annotateMediaSources(element, clone);
             let liveInputs;
             let controlLabels;
             if (clone.querySelector(INTERFACE_ROOT_SELECTOR) || matches(clone, INTERFACE_ROOT_SELECTOR)) {
@@ -2206,7 +2205,7 @@
             }
             processCodeBlocks(clone, format, replacements);
             processMath(clone);
-            processMedia(clone, format, replacements, mediaSources, debugNodes);
+            processMedia(clone, format, replacements, mediaSources, imageBudget, debugNodes, options.pageImages, options.imageTurn);
             processLinks(clone, format, replacements, debugNodes);
             processTables(clone, format, replacements, debugNodes);
 
@@ -2481,7 +2480,7 @@
                 if (node.nodeType !== 1) return '';
                 const name = node.localName;
                 if (['script', 'style', 'iframe', 'object', 'template', 'link', 'meta'].includes(name)) return '';
-                const tag = /^(?:a|article|b|blockquote|br|button|canvas|code|div|em|figure|figcaption|h[1-6]|hr|img|input|label|li|p|pre|section|span|strong|table|tbody|td|th|thead|tr|ul|ol)$/.test(name) ? name : 'div';
+                const tag = /^(?:a|article|b|blockquote|br|button|canvas|code|div|em|figure|figcaption|h[1-6]|hr|img|input|label|li|p|picture|pre|section|source|span|strong|table|tbody|td|th|thead|tr|ul|ol)$/.test(name) ? name : 'div';
                 const attributes = [];
                 for (const key of ['data-d-component', 'data-d-direction', 'data-d-align', 'data-d-variant', 'data-d-size', 'data-d-weight',
                     'data-d-text-align', 'data-message-author-role', 'data-message-role', 'role', 'type']) {
@@ -2523,15 +2522,21 @@
                     attributes.push(` data-chatgpt-search-unit-key="${alias(unitKey)}${role}"`);
                 }
                 if (node.hasAttribute('alt')) attributes.push(` alt="${sanitizeHtml(redactWidgetText(node.getAttribute('alt')).slice(0, 200))}"`);
-                if (tag === 'img') {
-                    const source = node.getAttribute('src') || '';
+                if (tag === 'img' || tag === 'source') {
+                    const source = node.getAttribute('src');
                     const graphicText = redactWidgetText(svgImageLabel(node));
-                    const placeholder = node.getAttribute('data-d-component') === 'svg' || WIDGET_SVG_PREFIX.test(source)
+                    const placeholder = node.getAttribute('data-d-component') === 'svg' || WIDGET_SVG_PREFIX.test(source || '')
                         ? 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32">' +
                             (graphicText ? `<desc>${sanitizeHtml(graphicText)}</desc>` : '') + '<rect width="64" height="32" fill="#aaa"/></svg>')
-                        : /^https?:\/\//i.test(source) ? 'https://example.invalid/widget-image.png'
+                        : /^https?:\/\//i.test(source || '') ? 'https://example.invalid/widget-image.png'
                             : 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
-                    attributes.push(` src="${sanitizeHtml(placeholder)}"`);
+                    for (const key of ['src', 'data-src', 'srcset', 'data-srcset']) {
+                        if (node.hasAttribute(key)) attributes.push(` ${key}="${node.getAttribute(key).trim() ? sanitizeHtml(placeholder) : ''}"`);
+                    }
+                    const loading = node.getAttribute('loading');
+                    if (loading === 'lazy' || loading === 'eager') attributes.push(` loading="${loading}"`);
+                    if (node.hasAttribute('sizes')) attributes.push(' sizes="100vw"');
+                    if (tag === 'source' && node.hasAttribute('media')) attributes.push(' media="(min-width: 1px)"');
                 }
                 if (tag === 'a' && node.hasAttribute('href')) attributes.push(' href="#example-link"');
                 if (includeUnknown && tag === 'input' && !/^(?:password|hidden|file)$/.test(node.type) && node.value) {
@@ -2550,7 +2555,7 @@
                     });
                 if (styles.length) attributes.push(` style="${styles.join(';')}"`);
                 const opening = `<${tag}${attributes.join('')}>`;
-                if (['br', 'hr', 'img', 'input'].includes(tag)) return opening;
+                if (['br', 'hr', 'img', 'input', 'source'].includes(tag)) return opening;
                 const children = [];
                 for (const child of node.childNodes) {
                     children.push(describe(child, depth + 1));
@@ -2696,21 +2701,26 @@
             const key = messageKey(messageElement, provider, state.container);
             if (state.seen.has(key)) return true;
             const contentRoot = selectContentRoot(messageElement, provider);
+            const messageId = providerMessageId(messageElement, provider);
+            const index = state.messages.length;
+            const sender = identifySender(messageElement, index, provider);
             const details = interfaceId ? {} : null;
             if (details && !hasRenderedInterface(contentRoot)) return false;
             if (state.widgetDebugEntries?.has(key)) captureWidgetDebug(state, messageElement, provider, key, interfaceId, true);
             const debugTurn = state.widgetDebugEntries?.get(key);
+            const pageImages = state.pageImages && !interfaceId ? new Set() : null;
+            const imageTurn = state.imageBudget.deferred ? {
+                root: contentRoot, turn: messageElement, key, provider, scroller: state.container, sender,
+                turnIds: interfaceId ? [interfaceId] : [...new Set(providerIds(messageId))]
+            } : undefined;
             const content = serializeMessageContent(contentRoot, format, {
-                stripMessageMetadata: true, imageBudget: state.imageBudget, details, debugWidgets: debugTurn?.widgets
+                stripMessageMetadata: true, imageBudget: state.imageBudget, details, debugWidgets: debugTurn?.widgets, pageImages, imageTurn
             });
             // Empty mounted turns stay eligible for a later capture.
             if (!normalizeWhitespace(content)) return false;
             state.seen.add(key);
 
-            const index = state.messages.length;
-            const sender = identifySender(messageElement, index, provider);
             const timestamp = extractMessageTimestamp(messageElement, provider);
-            const messageId = providerMessageId(messageElement, provider);
             const message = {
                 sender: sender.sender,
                 senderType: sender.sender === 'You' ? 'user' : 'assistant',
@@ -2720,6 +2730,10 @@
                 order: conversationOffset(messageElement, state.container, provider)
             };
             if (messageId) message.providerMessageId = messageId;
+            if (pageImages?.size && messageId) {
+                const images = [...pageImages].filter(image => content.includes(image));
+                if (images.length) state.pageImages.set(message, { content: images.join('\n\n') });
+            }
             if (details) {
                 state.renderedInterfaces.set(interfaceId, { message, ...details });
             }
@@ -4395,8 +4409,7 @@
             }, timeout, response => readImageBody(response, maxBytes));
             if (!response?.ok) return null;
 
-            let contentType = String(response.headers?.get?.('content-type') || '');
-            if (/application\/json/i.test(contentType)) {
+            if (/application\/json/i.test(response.headers?.get?.('content-type') || '')) {
                 const metadata = response.body;
                 // This endpoint reports failure as HTTP 200 with an error envelope,
                 // so response.ok says nothing about whether a file came back.
@@ -4408,23 +4421,40 @@
                 // there would hand the reader's ChatGPT credentials to a
                 // third-party host, so only a same-origin hop stays authenticated.
                 const sameOrigin = isSameOrigin(doc, downloadUrl);
-                if (!sameOrigin) {
-                    // Signed CDN URLs are already loadable as image sources, but
-                    // the CDN may not grant fetch access. Avoid a noisy CORS
-                    // failure and preserve the original image URL instead.
-                    return { sourceUrl: downloadUrl, external: true };
-                }
                 timeout = attachmentRequestTimeout(doc, options);
-                if (timeout <= 0) return null;
+                if (!sameOrigin) {
+                    const { embedded, blocked } = await readPortableImage(doc, downloadUrl, options.imageBudget, timeout, maxBytes, descriptor.mimeType);
+                    return embedded || { sourceUrl: downloadUrl, external: true, blocked };
+                }
                 response = await fetchWithTimeout(doc, downloadUrl,
                     { credentials: 'include', headers: chatGptAuthHeaders(options.chatGptAuth) },
                     timeout, response => readImageBody(response, maxBytes));
-                if (!response?.ok) return null;
-                contentType = String(response.headers?.get?.('content-type') || '');
             }
+            return encodeDownloadedImage(response, doc, maxBytes, descriptor.mimeType);
+        }
 
+        async function readPortableImage(doc, url, budget, timeout, maxBytes, fallbackType) {
+            if (timeout <= 0) return {};
+            const cdnPath = inlineImageCdnPath(url);
+            // The inline CDN serves whole families of images with the same
+            // response policy. Stop repeating a failed browser read in that
+            // family. The original source stays available as an image link.
+            if (cdnPath && budget?.unreadableCdnPaths.has(cdnPath)) return { blocked: true };
+            const response = await fetchWithTimeout(doc, url,
+                { credentials: 'omit', redirect: fallbackType && !cdnPath ? 'follow' : 'error' },
+                timeout, result => readImageBody(result, maxBytes));
+            if (!response && cdnPath) {
+                budget?.unreadableCdnPaths.add(cdnPath);
+                return { blocked: true };
+            }
+            return { embedded: encodeDownloadedImage(response, doc, maxBytes, fallbackType) };
+        }
+
+        function encodeDownloadedImage(response, doc, maxBytes, fallbackType) {
+            if (!response?.ok) return null;
+            const contentType = String(response.headers?.get?.('content-type') || '');
             const mimeType = contentType && !/^application\/octet-stream(?:;|$)/i.test(contentType)
-                ? imageMimeType(contentType) : imageMimeType(descriptor.mimeType);
+                ? imageMimeType(contentType) : imageMimeType(fallbackType);
             if (!mimeType) return null;
             const declaredSize = Number(response.headers?.get?.('content-length') || 0);
             if (declaredSize > maxBytes) return null;
@@ -4436,24 +4466,14 @@
             return dataUrl ? { dataUrl, size: bytes.byteLength } : null;
         }
 
-        async function rasterizePendingSvg(doc, url, budget, timeout) {
+        async function rasterizePendingSvg(doc, url, budget, until) {
             // A lazy carousel image may still be off screen after the sweep.
             // A detached eager image decodes in image mode without mounting SVG.
             const image = doc.createElement('img');
             const win = getWindow(doc);
-            let timer;
-            try {
-                image.src = url;
-                await Promise.race([
-                    image.decode(),
-                    new Promise(resolve => { timer = win.setTimeout(resolve, timeout); })
-                ]);
-                return image.naturalWidth ? canvasDataUrl(image, budget) : '';
-            } catch (error) {
-                return '';
-            } finally {
-                win.clearTimeout(timer);
-            }
+            image.src = url;
+            const decoded = await waitForImageDecode(image, win, Math.min(METADATA_FETCH_TIMEOUT, until - now(win)));
+            return decoded ? retryImageRasterization(image, budget, win, until, directMediaSource(image)) : '';
         }
 
         async function waitForImageDecode(image, win, timeout) {
@@ -4473,101 +4493,263 @@
             return decoded || Boolean(image.complete && image.naturalWidth > 0);
         }
 
-        async function retryImageRasterization(image, budget, win, timeout) {
+        async function retryImageRasterization(image, budget, win, until, url) {
             const attempts = budget.rasterizationAttempts;
             const delayMs = budget.rasterizationRetryDelayMs;
             for (let attempt = 0; attempt < attempts; attempt++) {
+                if (now(win) >= until || directMediaSource(image) !== url) break;
                 const status = {};
                 const dataUrl = canvasDataUrl(image, budget, status);
-                if (dataUrl || !status.blank || attempt === attempts - 1) return dataUrl;
-                const remaining = timeout - (attempt * delayMs);
+                if (dataUrl || status.tainted || attempt === attempts - 1) return dataUrl;
+                const remaining = until - now(win);
                 if (remaining <= 0) break;
                 if (delayMs > 0) await new Promise(resolve => win.setTimeout(resolve, Math.min(delayMs, remaining)));
             }
             return '';
         }
 
-        // Embed deferred media that appears in the export. Blob bytes are read
-        // directly; blank remote-image captures wait for decode and retry.
+        function imageSlot(element, root) {
+            const path = [];
+            for (let node = element; node && node !== root; node = node.parentElement) {
+                if (!node.parentElement) return null;
+                path.push([Array.from(node.parentElement.children).indexOf(node), node.localName]);
+            }
+            const slot = { path: path.reverse(), alt: element.getAttribute('alt'), label: element.getAttribute('aria-label') };
+            slot.uniqueLabel = Boolean(normalizeWhitespace(slot.alt) || normalizeWhitespace(slot.label)) &&
+                queryAll(root, 'img').filter(image => hasImageSlotLabel(image, slot)).length === 1;
+            return slot;
+        }
+
+        function hasImageSlotLabel(element, slot) {
+            return element.getAttribute('alt') === slot.alt && element.getAttribute('aria-label') === slot.label;
+        }
+
+        function imageInSlot(root, slot) {
+            if (!slot) return null;
+            let element = root;
+            for (const [index, tag] of slot.path) {
+                element = element.children[index];
+                if (element?.localName !== tag) {
+                    element = null;
+                    break;
+                }
+            }
+            if (element?.localName === 'img' && hasImageSlotLabel(element, slot)) return element;
+            if (!slot.uniqueLabel) return null;
+            const candidates = queryAll(root, 'img').filter(image => hasImageSlotLabel(image, slot));
+            return candidates.length === 1 ? candidates[0] : null;
+        }
+
+        function scrollerViewportTop(scroller) {
+            const doc = scroller.ownerDocument;
+            return scroller === doc.scrollingElement || scroller === doc.documentElement
+                ? 0 : scroller.getBoundingClientRect().top + scroller.clientTop;
+        }
+
+        function imageScrollPosition(element, scroller) {
+            if (!scroller.contains(element)) return undefined;
+            let box = element;
+            while (box !== scroller && !box.getClientRects().length) box = box.parentElement;
+            if (box === scroller) return undefined;
+            const { top, bottom } = scrollRange(scroller);
+            const offset = box.getBoundingClientRect().top - scrollerViewportTop(scroller);
+            return Math.max(top, Math.min(bottom, scroller.scrollTop + offset - scroller.clientHeight / 3));
+        }
+
+        function imageStillInTurn({ element, root, turn, key, mountedKey, provider, scroller }) {
+            return element.isConnected && root?.contains(element) && messageKey(turn, provider, scroller) === (mountedKey ?? key);
+        }
+
+        function rebindPendingImages(budget, candidates, provider, scroller, revisiting = false) {
+            const needsBinding = [...budget.pendingImageSources].filter(item => item.slot && item.turnIds.length && !imageStillInTurn(item));
+            if (!needsBinding.length || !candidates.length) return;
+            const turns = candidates.map(turn => ({ turn, ids: providerIds(providerMessageId(turn, provider)) }));
+            for (const item of needsBinding) {
+                const matching = turns.filter(({ turn, ids }) => {
+                    if (!item.turnIds.every(id => ids.includes(id))) return false;
+                    const sender = identifySender(turn, 1, provider);
+                    return !sender.reliable || !item.sender.reliable || sender.sender === item.sender.sender;
+                });
+                if (matching.length !== 1) continue;
+                const { turn } = matching[0];
+                if (revisiting) item.revisitTurnReached = true;
+                const root = selectContentRoot(turn, provider);
+                const element = imageInSlot(root, item.slot);
+                if (!element) continue;
+                Object.assign(item, { turn, root, element, scroller, mountedKey: messageKey(turn, provider, scroller) });
+                if (scroller) item.position = imageScrollPosition(element, scroller) ?? item.position;
+            }
+        }
+
+        function refreshPendingImageSources(budget) {
+            for (const item of budget.pendingImageSources) {
+                if (!imageStillInTurn(item)) continue;
+                const source = directMediaSource(item.element);
+                if (!source) continue;
+                item.url = source;
+                item.pendingSvg = source.length <= MAX_WIDGET_SVG_LENGTH && WIDGET_SVG_PREFIX.test(source);
+                item.lateSource = true;
+                budget.pendingImageSources.delete(item);
+            }
+        }
+
+        async function waitForPendingImageSources(budget, scroller, wait, timeout) {
+            refreshPendingImageSources(budget);
+            if (timeout <= 0 || !budget.pendingImageSources.size) return;
+            const viewportTop = scroller ? scrollerViewportTop(scroller) : 0;
+            const visible = [...budget.pendingImageSources].filter(item => {
+                if (item.waited || !imageStillInTurn(item)) return false;
+                if (!scroller) return true;
+                const { element } = item;
+                if (!scroller.contains(element) || !element.getClientRects().length) return false;
+                const bounds = element.getBoundingClientRect();
+                return bounds.bottom >= viewportTop && bounds.top < viewportTop + scroller.clientHeight;
+            });
+            if (!visible.length) return;
+            visible.forEach(item => { item.waited = true; });
+            // Wait together for this viewport's images. A placeholder that never
+            // gets a source must not stall every subsequent scroll step.
+            await wait(Math.min(IMAGE_SOURCE_WAIT, timeout));
+            refreshPendingImageSources(budget);
+        }
+
+        async function revisitPendingImageSources(budget, scroller, provider, selector, wait, deadline, remainingSteps) {
+            refreshPendingImageSources(budget);
+            const doc = scroller.ownerDocument;
+            const win = getWindow(doc);
+            const pending = [...budget.pendingImageSources].sort((a, b) => Number(Boolean(a.waited)) - Number(Boolean(b.waited)));
+            const positionOf = item => (imageStillInTurn(item) ? imageScrollPosition(item.element, scroller) : undefined) ?? item.position;
+            const retryDeadline = Math.min(deadline, now(win) + IMAGE_SOURCE_RETRY_DURATION);
+            const stopLimit = Math.min(IMAGE_SOURCE_RETRY_STOPS, remainingSteps);
+            const visitedPositions = new Map();
+            let stops = 0;
+            // Hydrated turns can change the height between an image and the scroll
+            // edge. Try each recorded position first, then probe nearby viewports
+            // for unresolved turns without sweeping the whole transcript again.
+            probes: for (const offset of [0, -0.75, 0.75, -1.5, 1.5]) {
+                const attempted = new Set();
+                for (const item of pending) {
+                    if (stops >= stopLimit || now(win) >= retryDeadline || !scroller.isConnected) break probes;
+                    if (item.url || attempted.has(item) || (offset && item.revisitMatched)) continue;
+                    const position = positionOf(item);
+                    if (position === undefined) continue;
+                    const range = scrollRange(scroller);
+                    const target = Math.round(Math.max(range.top, Math.min(range.bottom, position + offset * scroller.clientHeight)));
+                    const group = pending.filter(candidate => !candidate.url && !attempted.has(candidate) &&
+                        candidate.key === item.key && !visitedPositions.get(candidate)?.has(target) &&
+                        Math.abs(positionOf(candidate) - position) < scroller.clientHeight / 2);
+                    if (!group.length) continue;
+                    scroller.scrollTop = target;
+                    const until = Math.min(retryDeadline, now(win) + IMAGE_SOURCE_RETRY_WAIT);
+                    for (const candidate of group) {
+                        if (!visitedPositions.has(candidate)) visitedPositions.set(candidate, new Set());
+                        visitedPositions.get(candidate).add(target);
+                        attempted.add(candidate);
+                        candidate.revisitAttempted = true;
+                    }
+                    stops++;
+                    while (now(win) < until && group.some(candidate => !candidate.url)) {
+                        rebindPendingImages(budget, findMessageCandidates(doc, selector), provider, scroller, true);
+                        for (const candidate of group) {
+                            if (imageStillInTurn(candidate)) candidate.revisitMatched = true;
+                        }
+                        refreshPendingImageSources(budget);
+                        if (group.some(candidate => !candidate.url)) await wait(Math.max(0, Math.min(50, until - now(win))));
+                    }
+                }
+            }
+            budget.imageReport.imageRevisitStops = stops;
+            budget.imageReport.imageSourcesRecoveredOnRevisit = pending.filter(item => item.url).length;
+        }
+
+        // Prefer original image bytes. When they cannot be read, wait for the
+        // browser to decode the image before retrying canvas capture.
         async function resolveDeferredMedia(messages, budget, doc, format, onImage, debugEntries) {
             const deferred = budget?.deferred;
             if (!deferred || deferred.size === 0) return;
             budget.deferred = null;
             const win = getWindow(doc);
-            const until = now(win) + PAGE_MEDIA_MAX_DURATION;
             const fragments = debugEntries ? [...debugEntries.values()].filter(turn => turn.message)
                 .flatMap(turn => [...turn.widgets.values()].filter(widget => widget.content !== undefined)) : [];
             const allMessages = [...messages, ...fragments];
-            const tokens = Array.from(deferred.keys()).filter(token => allMessages.some(message => String(message.content).includes(token)));
-            const usedTokens = new Set(tokens);
+            const mediaMarker = new RegExp(`${MARKER_PREFIX}MEDIA_\\d+__`, 'g');
+            const usedTokens = new Set(allMessages.flatMap(message => String(message.content).match(mediaMarker) || []));
+            const tokens = [...deferred.keys()].filter(token => usedTokens.has(token));
+            const until = now(win) + Math.max(PAGE_MEDIA_MAX_DURATION,
+                Math.min(ATTACHMENT_MAX_DURATION, tokens.length * ATTACHMENT_TIME_PER_IMAGE));
             for (const [token, item] of deferred) {
                 if (!usedTokens.has(token)) {
-                    finishImageReport(budget, item.diagnostic, 'notExported', 'Image was detected but did not appear in exported content.');
+                    finishImageReport(budget, item.diagnostic, 'notExported', 'Image was detected but did not appear in exported content.', item.element);
                 }
             }
             const resolved = new Map();
+            const embeddedByUrl = new Map();
             for (const [index, token] of tokens.entries()) {
-                const { url, element, pendingSvg, pendingRaster, diagnostic } = deferred.get(token);
+                const { url, element, pendingSvg, diagnostic, lateSource, waited, revisitMatched, revisitTurnReached, revisitAttempted } = deferred.get(token);
                 const maxBytes = Math.min(budget.perImage, budget.remaining);
-                let dataUrl = '';
-                if (maxBytes > 0) {
+                const remote = isSafeRemoteImageSource(url);
+                const cachedData = embeddedByUrl.get(url);
+                let dataUrl = cachedData || (isSafeEmbeddedImageSource(url, maxBytes) ? url : '');
+                let decoded = false;
+                let blocked = false;
+                if (lateSource) recordImageOutcome(budget, 'lateSources');
+                if (!dataUrl && maxBytes > 0 && (remote || isPageBlob(url, element))) {
                     const timeout = Math.min(METADATA_FETCH_TIMEOUT, until - now(win));
-                    if (pendingSvg) {
-                        if (timeout > 0) dataUrl = await rasterizePendingSvg(doc, url, budget, timeout);
-                    } else if (!pendingRaster) {
-                        const response = timeout > 0 ? await fetchWithTimeout(doc, url, { credentials: 'omit' }, timeout,
-                            response => readImageBody(response, maxBytes)) : null;
-                        const mimeType = imageMimeType(response?.headers?.get?.('content-type'));
-                        if (response?.ok && mimeType && response.body instanceof Uint8Array && response.body.byteLength > 0) {
-                            dataUrl = bytesToDataUrl(response.body, mimeType, doc);
-                        }
+                    const result = await readPortableImage(doc, url, budget, timeout, maxBytes);
+                    dataUrl = result.embedded?.dataUrl || '';
+                    blocked = result.blocked;
+                    if (!dataUrl && directMediaSource(element) === url) {
+                        decoded = await waitForImageDecode(element, win, Math.min(METADATA_FETCH_TIMEOUT, until - now(win)));
+                        if (decoded) dataUrl = await retryImageRasterization(element, budget, win, until, url);
                     }
-                    if (!dataUrl && pendingRaster) {
-                        const timeout = Math.min(METADATA_FETCH_TIMEOUT, until - now(win));
-                        const decoded = await waitForImageDecode(element, win, timeout);
-                        if (directMediaSource(element) === url) {
-                            dataUrl = await retryImageRasterization(element, budget, win, Math.max(0, until - now(win)));
-                        }
-                        if (!dataUrl) recordImageOutcome(budget, decoded ? 'captureFailures' : 'loadFailures');
-                    } else if (!dataUrl) {
-                        dataUrl = canvasDataUrl(element, budget);
-                    }
+                } else if (!dataUrl && maxBytes > 0 && pendingSvg) {
+                    dataUrl = await rasterizePendingSvg(doc, url, budget, until);
                 }
                 let source = dataUrl;
                 if (dataUrl) {
-                    budget.remaining -= embeddedImageSize(dataUrl);
+                    if (!cachedData) {
+                        budget.remaining -= embeddedImageSize(dataUrl);
+                        embeddedByUrl.set(url, dataUrl);
+                    }
                     finishImageReport(budget, diagnostic, 'embedded', 'Image bytes embedded after deferred capture.');
-                } else if (pendingRaster && isSafeRemoteImageSource(url)) {
+                } else if (remote) {
                     // The page can display this URL without exposing its bytes to
                     // fetch. Keep it as an image link when CORS or canvas taint
                     // prevents an embedded copy.
                     source = url;
-                    const reason = maxBytes <= 0 ? 'Image embedding budget was exhausted; the source URL was retained.' :
-                        element?.complete && element?.naturalWidth > 0
-                            ? 'Image loaded in ChatGPT, but the browser would not expose its pixels for embedding (often due to CORS). The source URL was retained.'
-                            : 'Image did not finish loading before capture; the source URL was retained.';
-                    finishImageReport(budget, diagnostic, 'sourceLinks', reason);
+                    const reason = maxBytes <= 0 ? 'Image embedding byte budget was exhausted.' :
+                        now(win) >= until ? 'Image recovery reached its time limit.' :
+                        blocked ? 'The browser could not read bytes from the OpenAI inline image CDN.' :
+                        'Image download and canvas capture did not yield portable image bytes.';
+                    finishImageReport(budget, diagnostic, 'sourceLinks', reason, element);
+                    if (blocked) recordImageOutcome(budget, 'cdnReadFailures');
                 } else {
-                    finishImageReport(budget, diagnostic, 'unavailable', 'Deferred image capture failed and no safe source URL could be retained.');
-                    if (pendingRaster && !element?.complete) recordImageOutcome(budget, 'loadFailures');
+                    const reason = url ? 'Deferred image capture failed and no safe source URL could be retained.' :
+                        revisitMatched ? 'The matching image still had no selected source after revisiting its turn.' :
+                        revisitTurnReached ? 'The turn remounted, but its image could not be matched to the capture.' :
+                        revisitAttempted ? 'The turn could not be found during the image retry.' :
+                        waited ? 'The image element still had no selected source after waiting.' :
+                            'The image element had no selected source when its turn was captured.';
+                    finishImageReport(budget, diagnostic, 'unavailable', reason, element);
                 }
-                resolved.set(token, { source });
+                if (!dataUrl && maxBytes > 0) recordImageOutcome(budget, decoded || pendingSvg ? 'captureFailures' : 'loadFailures');
+                resolved.set(token, source && (format === 'markdown' ? escapeMarkdownUrl(source) : sanitizeHtml(source)));
                 onImage?.(index + 1, tokens.length);
             }
             for (const message of allMessages) {
                 let content = String(message.content);
-                resolved.forEach(({ source }, token) => {
-                    if (!content.includes(token)) return;
+                for (const token of new Set(content.match(mediaMarker))) {
+                    const source = resolved.get(token);
                     if (source) {
                         content = content.split(token).join(source);
-                        return;
+                        continue;
                     }
                     const label = alt => alt && alt !== 'Image' ? `[Image: ${alt}]` : '[Image]';
                     content = format === 'markdown'
                         ? content.replace(new RegExp(`!\\[((?:\\\\.|[^\\]\\\\])*)\\]\\(${token}\\)`, 'g'), (match, alt) => label(alt))
                         : content.replace(new RegExp(`<img class="exported-media" src="${token}" alt="([^"]*)">`, 'g'),
                             (match, alt) => `<span class="media-placeholder">${label(alt)}</span>`);
-                });
+                }
                 message.content = content;
             }
         }
@@ -4794,6 +4976,8 @@
                 const snapshot = options.renderedInterfaces?.get(id);
                 if (snapshot) {
                     message.content = mergeRenderedInterface(message.content, snapshot);
+                } else if (options.pageImages?.has(id)) {
+                    appendMessageEnrichment(message, options.pageImages.get(id).content, null);
                 }
                 for (const descriptor of descriptors) {
                     const name = descriptor.name || (descriptor.kind === 'image' ? 'Image attachment' : 'File attachment');
@@ -4826,6 +5010,7 @@
                     const needle = descriptor.fileId || name;
                     if (embedded) {
                         if (embedded.external) {
+                            if (embedded.blocked) recordImageOutcome(imageBudget, 'cdnReadFailures');
                             finishImageReport(imageBudget, diagnostic, 'sourceLinks',
                                 'The cross-origin image bytes could not be read; the original CDN URL was kept.');
                             appendMessageEnrichment(message,
@@ -5082,8 +5267,11 @@
                         }
                         if (embedded) {
                             const src = embedded.external ? embedded.sourceUrl : embedded.dataUrl;
-                            if (embedded.external) finishImageReport(imageBudget, diagnostic, 'sourceLinks',
-                                'The cross-origin image bytes could not be read; the original CDN URL was kept.');
+                            if (embedded.external) {
+                                if (embedded.blocked) recordImageOutcome(imageBudget, 'cdnReadFailures');
+                                finishImageReport(imageBudget, diagnostic, 'sourceLinks',
+                                    'The cross-origin image bytes could not be read; the original CDN URL was kept.');
+                            }
                             else {
                                 imageBudget.remaining -= embedded.size;
                                 finishImageReport(imageBudget, diagnostic, 'embedded', 'Image bytes retrieved from ChatGPT and embedded.');
@@ -5367,8 +5555,17 @@
             return Boolean(chatGptConversationId(doc));
         }
 
+        function hasPageImage(messageElement, provider, roles) {
+            return providerIds(providerMessageId(messageElement, provider)).some(id => roles.has(id)) &&
+                queryAll(selectContentRoot(messageElement, provider), 'img, canvas').some(image =>
+                    !image.closest('[hidden], [data-assistant-sources-payload]') &&
+                    (matches(image, 'canvas') || (image.getAttribute('alt') !== '' &&
+                        (directMediaSource(image) || image.hasAttribute('srcset') || image.closest('picture') ||
+                            normalizeWhitespace(image.getAttribute('alt'))))));
+        }
+
         async function extractConversationFull(options = {}) {
-            options = { ...options, imageBudget: { ...createImageBudget(options), deferred: new Map() } };
+            options = { ...options, imageBudget: { ...createImageBudget(options), deferred: new Map(), pendingImageSources: new Set() } };
             const doc = resolveDocument(options.document);
             const provider = providerFor(options.provider, doc);
             const format = options.format || 'markdown';
@@ -5403,19 +5600,24 @@
                         const interfaceIds = new Set(assistants.filter(({ message }) => isPayloadInterfaceReply(message))
                             .map(({ message, nodeId }) => String(message.id || nodeId)));
                         const assistantIds = new Set(assistants.map(({ message, nodeId }) => String(message.id || nodeId)));
-                        const mounted = interfaceIds.size || doc.querySelector(INTERFACE_ROOT_SELECTOR) ? findMessages(doc, provider) : [];
+                        const pageImageRoles = new Map(mainPayloadMessages(entries, true).filter(entry =>
+                            !payloadAttachmentDescriptors(payloadRenderableMessage(entry.message)).some(descriptor => descriptor.kind === 'image'))
+                            .map(entry => [String(entry.message.id || entry.nodeId), payloadMessageRole(entry.message, true)]));
+                        const mounted = interfaceIds.size || doc.querySelector(`${INTERFACE_ROOT_SELECTOR}, img, canvas`)
+                            ? findMessages(doc, provider) : [];
                         const mountedWidgets = mounted.map(element =>
                             hasRenderedInterface(messageScope(element, provider))
                                 ? renderedInterfaceMessageId(element, provider, assistantIds) : '').filter(Boolean);
+                        const mountedImages = mounted.some(element => hasPageImage(element, provider, pageImageRoles));
                         // A stored marker can trigger a sweep even when its widget
                         // is still off screen. Anchor the sweep to the active branch.
                         const activeIds = options.scroll === false || !interfaceIds.size ? null :
                             new Set(entries.map(({ message, nodeId }) => String(message.id || nodeId)));
-                        if (options.widgetDebugEntries || mountedWidgets.length || (activeIds && mounted.some(element =>
+                        if (options.widgetDebugEntries || mountedWidgets.length || mountedImages || (activeIds && mounted.some(element =>
                             providerIds(providerMessageId(element, provider)).some(id => activeIds.has(id))))) {
                             const standaloneIds = new Set(mainPayloadMessages(entries, true)
                                 .map(({ message, nodeId }) => String(message.id || nodeId)));
-                            options = { ...payloadOptions, interfacePayload: payload,
+                            options = { ...payloadOptions, interfacePayload: payload, pageImageRoles,
                                 interfaceIds: new Set([...interfaceIds, ...mountedWidgets]), assistantIds,
                                 recoveryInterfaceIds: new Set([...mountedWidgets, ...[...interfaceIds].filter(id => standaloneIds.has(id))]) };
                         }
@@ -5466,7 +5668,8 @@
             const state = { seen: new Set(), messages: [], container, lines: 0, imageBudget: options.imageBudget,
                 widgetDebugEntries: options.widgetDebugEntries,
                 redactWidgetDebug: options.redactWidgetDebug,
-                renderedInterfaces: options.interfacePayload ? new Map() : null };
+                renderedInterfaces: options.interfacePayload ? new Map() : null,
+                pageImages: options.interfacePayload ? new Map() : null };
             const seenKeys = new Set();
             // Turns that were on screen but had nothing to serialize yet. They are
             // the reason for the return pass below.
@@ -5512,19 +5715,20 @@
                     messageSelector = resolveMessageSelector(doc, provider);
                     candidates = findMessageCandidates(doc, messageSelector);
                 }
+                rebindPendingImages(state.imageBudget, candidates, provider, state.container);
                 let waiting = 0;
                 candidates.forEach(messageElement => {
-                    const interfaceId = state.renderedInterfaces ? renderedInterfaceMessageId(messageElement, provider, options.assistantIds) : '';
+                    let interfaceId = state.renderedInterfaces ? renderedInterfaceMessageId(messageElement, provider, options.assistantIds) : '';
                     if (state.widgetDebugEntries) captureWidgetDebug(state, messageElement, provider,
                         messageKey(messageElement, provider, state.container), interfaceId);
-                    if (state.renderedInterfaces) {
+                    if (state.renderedInterfaces && !interfaceId && !hasPageImage(messageElement, provider, options.pageImageRoles)) return;
+                    if (interfaceId) {
                         const scope = messageScope(messageElement, provider);
                         for (const id of providerIds(providerMessageId(messageElement, provider))) {
                             if (id !== interfaceId && options.interfaceIds.has(id) && !unmatchedWidgetTurns.has(id)) {
                                 unmatchedWidgetTurns.set(id, { markup: widgetDiagnosticMarkup(scope), scope });
                             }
                         }
-                        if (!interfaceId) return;
                         matchedAssistantTurns.add(interfaceId);
                         oldestObservedAssistant = Math.min(oldestObservedAssistant, assistantOrder.get(interfaceId));
                         const scroller = state.container;
@@ -5564,7 +5768,8 @@
                             }
                         } else if (!hasWidget && isValidMessage(messageElement, provider)) {
                             inspectedAssistants.add(interfaceId);
-                            return;
+                            if (!hasPageImage(messageElement, provider, options.pageImageRoles)) return;
+                            interfaceId = '';
                         }
                     }
                     const key = messageKey(messageElement, provider, state.container);
@@ -5725,6 +5930,7 @@
                     await settle(state.renderedInterfaces !== null);
                     capture();
                 }
+                await waitForPendingImageSources(state.imageBudget, scroller, wait, deadline - now(win));
             };
             const sweepDownward = async (scroller, retry = false, keepRecovering = needsWidgetRecovery) => {
                 // Pin to the top until the container stops growing so providers
@@ -5959,7 +6165,7 @@
             };
 
             if (state.renderedInterfaces) capture();
-            if (container && !allAssistantsInspected()) {
+            if (container && (!allAssistantsInspected() || state.imageBudget.pendingImageSources.size)) {
                 const originalTop = container.scrollTop;
                 let scroller = container;
 
@@ -5967,8 +6173,12 @@
                     await awaitVisible();
 
                     const reversed = scrollRange(scroller).reversed;
-                    scroller = await (reversed ? sweepUpward(scroller) : sweepDownward(scroller));
-                    capture();
+                    if (!allAssistantsInspected()) {
+                        scroller = await (reversed ? sweepUpward(scroller) : sweepDownward(scroller));
+                        capture();
+                    } else {
+                        await waitForPendingImageSources(state.imageBudget, scroller, wait, deadline - now(win));
+                    }
                     if (needsWidgetRecovery() && scrollSteps < maxScrollSteps && !outOfTime()) {
                         // A second pass starts where the first ended and gives cold
                         // loaders time to mutate before treating a viewport as ready.
@@ -5999,6 +6209,8 @@
                         widgetRetryRecovered = state.renderedInterfaces.size - firstPassWidgets;
                     }
                     if (retriedWidgetScan) capture();
+                    await revisitPendingImageSources(state.imageBudget, scroller, provider, messageSelector, wait, deadline,
+                        maxScrollSteps - scrollSteps);
                 } finally {
                     // Whatever happened, the reader gets their scroll position back.
                     try {
@@ -6009,13 +6221,23 @@
                 }
             } else {
                 capture();
+                await waitForPendingImageSources(state.imageBudget, container, wait, deadline - now(win));
             }
 
             // The sweep's deadline bounds the sweep. Reading the stored conversation
             // afterwards has budgets of its own: it is what can still complete an
             // export whose sweep ran out of time (issue #41).
             const sweptInTime = !outOfTime();
-            await resolveDeferredMedia(state.messages, state.imageBudget, doc, format, (done, total) => emitProgress({
+            const pageImages = new Map();
+            let mediaMessages = state.messages;
+            if (options.interfacePayload) {
+                for (const [message, images] of state.pageImages) {
+                    const id = providerIds(message.providerMessageId).find(id => options.pageImageRoles.get(id) === message.senderType);
+                    if (id && !pageImages.has(id)) pageImages.set(id, images);
+                }
+                mediaMessages = [...state.renderedInterfaces.values()].map(snapshot => snapshot.message).concat([...pageImages.values()]);
+            }
+            await resolveDeferredMedia(mediaMessages, state.imageBudget, doc, format, (done, total) => emitProgress({
                 ...describe('attachments'), percent: Math.round(100 * done / total), lastPreview: `Image ${done} of ${total}`
             }), state.widgetDebugEntries);
             if (options.interfacePayload) {
@@ -6043,6 +6265,7 @@
                         ...options,
                         metadataDeadline: Math.min(options.outerDeadline, now(win) + (options.metadataMaxDuration ?? METADATA_MAX_DURATION)),
                         renderedInterfaces: state.renderedInterfaces,
+                        pageImages,
                         missingWidgetSnapshots,
                         widgetScanStatus: options.scroll === false ? 'disabled' :
                             !container ? 'no scroll container found' : !sweptInTime ? 'time limit reached' : 'enabled',
@@ -6340,7 +6563,7 @@
 
         function imageReportSummary(report) {
             if (!report || report.observed === 0) return '';
-            return `${report.observed} inspected; ${report.embedded} raster images embedded; ${report.inlineSvg || 0} inline SVGs; ` +
+            return `${report.observed} inspected; ${report.embedded} raster images embedded; ` +
                 `${report.sourceLinks} source links (not attached); ` +
                 `${report.unavailable} unavailable; ${report.notExported || 0} not present in exported content; ` +
                 `${report.loadFailures} load failure(s); ${report.captureFailures} capture failure(s)`;
@@ -6348,7 +6571,7 @@
 
         function imageDiagnosticReport(conversation, format, bundledImages) {
             const report = conversation.imageReport || {};
-            const entries = (report.entries || []).filter(entry => !['embedded', 'inlineSvg'].includes(entry.outcome));
+            const entries = (report.entries || []).filter(entry => entry.outcome !== 'embedded' && entry.outcome !== 'notExported');
             const grouped = new Map();
             entries.forEach(entry => {
                 const key = `${entry.outcome || 'unknown'}\n${entry.reason || 'No further detail available.'}`;
@@ -6358,17 +6581,18 @@
             });
             return [
                 `Chat Exporter ${conversation.version} · ${conversation.providerLabel} · ${format} · image report`,
-                `Images inspected: ${report.observed || 0}`,
-                `Raster images embedded in Markdown: ${report.embedded || 0}`,
-                `Inline SVG images retained in Markdown: ${report.inlineSvg || 0}`,
-                `Packaged raster image files: ${bundledImages}`,
+                `Images selected for export: ${(report.observed || 0) - (report.notExported || 0)}`,
+                `Raster images embedded: ${report.embedded || 0}`,
+                ...(bundledImages === null ? [] : [`Packaged raster image files: ${bundledImages}`]),
                 `Source URLs retained (not attached): ${report.sourceLinks || 0}`,
                 `Unavailable: ${report.unavailable || 0}`,
-                `Detected but absent from exported content: ${report.notExported || 0}`,
+                `Image candidates discarded during message selection: ${report.notExported || 0}`,
                 `Load failures: ${report.loadFailures || 0}`,
                 `Capture failures: ${report.captureFailures || 0}`,
-                ...(!report.embedded && !bundledImages ? ['ZIP not created: no raster image bytes were available to package.'] : []),
-                'Only raster image data is packaged beside Markdown. Inline SVGs remain in the Markdown; source URLs cannot be packaged when the browser blocks pixel access.',
+                ...(report.lateSources ? [`Image sources recovered after initial capture: ${report.lateSources}`] : []),
+                ...(report.imageRevisitStops ? [`Image retry stops: ${report.imageRevisitStops}. Sources recovered on revisit: ${report.imageSourcesRecoveredOnRevisit}`] : []),
+                ...(report.cdnReadFailures ? [`OpenAI inline CDN images kept as links after the browser could not read their bytes: ${report.cdnReadFailures}`] : []),
+                ...(bundledImages === 0 ? ['No image files were packaged in a Markdown ZIP.'] : []),
                 'Source URLs, image descriptions, and conversation content are omitted from this report.',
                 ...(grouped.size ? ['', 'Non-embedded image outcomes (matching reasons grouped):'] : []),
                 ...[...grouped.values()].map(group => {
@@ -6376,6 +6600,22 @@
                     const more = group.indexes.length > 8 ? `, and ${group.indexes.length - 8} more` : '';
                     return `- ${group.indexes.length} image(s) [${indexes}${more}]: ${group.outcome}; ${group.reason}`;
                 })
+            ].join('\n');
+        }
+
+        function imageFixtureSamples(conversation) {
+            return (conversation.imageReport?.fixtureSamples || []).map(({ index, markup }) =>
+                `<section><h2>Image ${index} DOM (redacted)</h2>${markup}</section>`);
+        }
+
+        function imageDiagnosticFixture(conversation, report) {
+            const samples = imageFixtureSamples(conversation);
+            return [
+                '<!doctype html><html lang="en"><meta charset="utf-8"><title>Redacted image export fixture</title>',
+                '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'">',
+                '<h1>Redacted image export fixture</h1>',
+                '<p>Image sources and text are synthetic. Images recovered from the stored conversation can have no corresponding DOM.</p>',
+                `<pre>${sanitizeHtml(report)}</pre>`, ...samples, '</html>'
             ].join('\n');
         }
 
@@ -6458,7 +6698,7 @@
                 '<h1>Redacted widget export fixture</h1>',
                 '<p>Text, control values, and media are synthetic. Recognized layout styles and component attributes are preserved. Large trees may be truncated.</p>',
                 `<pre>${sanitizeHtml(widgetDiagnosticReport(conversation))}</pre>`,
-                ...examples, ...samples, '</html>'
+                ...examples, ...samples, ...imageFixtureSamples(conversation), '</html>'
             ].join('\n');
         }
 
@@ -6481,6 +6721,7 @@
                 `Fixture redaction: ${unredacted ? 'disabled · contains private content' : 'enabled'}`,
                 `Export status: ${conversation.complete === false ? 'incomplete' : 'complete'}`,
                 `Widgets observed: ${count} in ${turns.length} turn(s)`,
+                ...(conversation.imageReport?.observed ? [`Image export: ${imageReportSummary(conversation.imageReport)}`] : []),
                 ...turns.flatMap(({ label, widgets }) => [label, ...widgets.map((widget, index) => `- ${describeWidget(widget, index)}`)]),
                 ...(missing ? ['', missing] : []),
                 '', 'The HTML fixture shows each observed widget alongside its export output.'
@@ -6500,7 +6741,8 @@
                 '<p>Widget output comes from the same serialization pass as the export. ' + (unredacted
                     ? '<strong>This private fixture contains original conversation content, identifiers, and media URLs.</strong>'
                     : 'Text and media are redacted. Large sections may be truncated.') + '</p>',
-                `<pre>${sanitizeHtml(report)}</pre>`, ...sections, ...missingWidgetExamples(conversation, unredacted), '</html>'
+                `<pre>${sanitizeHtml(report)}</pre>`, ...sections, ...missingWidgetExamples(conversation, unredacted),
+                ...imageFixtureSamples(conversation), '</html>'
             ].join('\n') };
         }
 
@@ -7136,7 +7378,7 @@
             let downloadContent = content;
             let mimeType = mimeFor(format);
             let files = [];
-            let bundledImageCount = 0;
+            let bundledImageCount = null;
             if (format === 'markdown' && options.bundleImages !== false) {
                 const bundle = bundleMarkdownImages(content, doc);
                 bundledImageCount = bundle.images.length;
@@ -7166,17 +7408,12 @@
             // where the reader will see it.
             const widgetDebug = conversation.widgetDebug ? widgetDebugArtifacts(conversation, format) : null;
             const imageReport = conversation.imageReport;
-            const hasImageIssues = Boolean(imageReport && (
-                imageReport.sourceLinks || imageReport.unavailable || imageReport.notExported ||
-                ((imageReport.inlineSvg || 0) > 0 && bundledImageCount === 0)
-            ));
+            const hasImageIssues = Boolean(imageReport && (imageReport.sourceLinks || imageReport.unavailable));
             if (hasImageIssues) {
                 const report = imageDiagnosticReport(conversation, format, bundledImageCount);
                 console.warn(`[Chat Exporter] Image export report:\n${report}`);
                 if (options.notify !== false && !widgetDebug && conversation.complete !== false) {
-                    const hasFixture = Array.isArray(conversation.widgetScanEvidence?.fixtureSamples);
-                    const fixture = hasFixture ? widgetDiagnosticFixture(conversation) : null;
-                    showImageDiagnostic(doc, report, fixture);
+                    showImageDiagnostic(doc, report, imageDiagnosticFixture(conversation, report));
                 }
             }
             if (widgetDebug && options.notify !== false) {

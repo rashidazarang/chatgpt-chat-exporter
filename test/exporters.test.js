@@ -1911,6 +1911,24 @@ test('a mounted widget survives when its stored assistant message is empty', asy
     assert.match(conversation.messages[1].content, /\| Three Little Birds \| 25M\+ \|/);
 });
 
+test('Markdown keeps ordinary DOM images alongside their stored replies', async t => {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const turn = document.querySelector('[data-message-author-role="assistant"]');
+    turn.dataset.messageId = 'd2';
+    turn.innerHTML = '<p>Mounted caption</p><a href="https://example.com/archive">Sleeve notes' +
+        '<img src="https://example.com/sleeve.png" alt="Marley sleeve"></a>';
+    dom.window.fetch = chatGptBackendStub({ payload: dilPayload('Stored Marley archive') }).fetch;
+
+    const conversation = await engine.extractConversationFull({ document, scroll: false, awaitStreaming: false });
+    assert.equal(conversation.source, 'payload');
+    assert.equal(conversation.messages[1].content,
+        'Stored Marley archive\n\n![Marley sleeve](https://example.com/sleeve.png)');
+    assert.equal(conversation.imageReport.observed, 1);
+    assert.equal(conversation.imageReport.notExported, 0);
+});
+
 test('a widget snapshot only merges with an assistant record shown to the reader', async t => {
     const dom = payloadDom();
     t.after(() => dom.window.close());
@@ -1986,7 +2004,13 @@ test('rendered ChatGPT widget export: all four carousel graphics use available c
     turn.replaceChildren(document.importNode(widgetFixtures.getElementById('career-slides').content, true));
     const images = Array.from(turn.querySelectorAll('img[data-d-component="svg"]'));
     assert.equal(images.length, 4);
-    for (const img of images) Object.defineProperties(img, { naturalWidth: { value: 180 }, naturalHeight: { value: 100 } });
+    for (const img of images) {
+        Object.defineProperties(img, {
+            complete: { value: true },
+            naturalWidth: { value: 180 },
+            naturalHeight: { value: 100 }
+        });
+    }
 
     // jsdom has no rasterizer. Verify the exporter sends all four images to
     // canvas, then emits the resulting image bytes into the export.

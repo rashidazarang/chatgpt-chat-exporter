@@ -95,6 +95,110 @@ for (const provider of ['chatgpt', 'gemini']) {
     }
 }
 
+test('image-only failures offer a sanitized fixture and valid dark artwork is exported', async ({ page }) => {
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="90" height="90">' +
+        '<rect width="90" height="90" fill="black"/><circle cx="7" cy="7" r="3" fill="white"/></svg>';
+    const turns = `<div data-message-author-role="assistant" data-message-id="a"><div data-d-component="card">
+        <p>Marley concert artwork</p>
+        <img alt="Night concert artwork" src="data:image/svg+xml,${encodeURIComponent(svg)}">
+        <img alt="Private Marley cover" src="https://images.example/private-cover.png">
+        </div></div>`;
+    const errors = await mount(page, { turns });
+    await page.getByAltText('Night concert artwork').evaluate(image => image.decode());
+    const result = await page.evaluate(async () => {
+        const exported = await window.ChatExporterEngine.exportConversationFull({
+            format: 'html', scroll: false, awaitStreaming: false, download: false
+        });
+        return exported.conversation;
+    });
+    expect(result.complete).toBe(true);
+    expect(result.messages[0].content).toMatch(/src="data:image\/png;base64,[^"]+" alt="Night concert artwork"/);
+    expect(result.imageReport.embedded).toBe(1);
+    expect(result.imageReport.sourceLinks).toBe(1);
+
+    const dialog = page.getByRole('dialog', { name: 'Image export report' });
+    const report = await dialog.getByRole('textbox').inputValue();
+    expect(report).toContain('Raster images embedded: 1');
+    expect(report).not.toContain('ZIP');
+    const downloading = page.waitForEvent('download');
+    await dialog.getByRole('button', { name: 'Download sanitized HTML fixture' }).click();
+    const diagnostic = await downloadedText(await downloading);
+    expect(diagnostic).toContain('Image 2 DOM (redacted)');
+    expect(diagnostic).toContain('data-d-component="card"');
+    expect(diagnostic).not.toMatch(/images\.example|Marley|private-cover/);
+    expect(errors).toEqual([]);
+});
+
+test('a CDN image can display with HTTP 200 while the exporter must keep its source link', async ({ page }) => {
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMwmHnmPwAFJwKVhZG1WQAAAABJRU5ErkJggg==', 'base64');
+    const errors = await mount(page, { turns: '<div data-message-author-role="assistant"><p>Marley sleeve notes</p></div>' });
+    const urls = ['front', 'back'].map(name => `https://images.openai.com/static-rsc-4/${name}?purpose=inline`);
+    const exporterRequests = [];
+    await page.route('https://images.openai.com/static-rsc-4/**', route => {
+        if (route.request().resourceType() === 'fetch') exporterRequests.push(route.request().url());
+        return route.fulfill({
+            contentType: 'image/png',
+            headers: { 'access-control-allow-origin': 'https://other.example' },
+            body: png
+        });
+    });
+    const result = await page.evaluate(async ({ sources, inlineSource }) => {
+        const turn = document.querySelector('[data-message-author-role="assistant"]');
+        const packaged = new Image();
+        packaged.alt = 'Archive artwork';
+        packaged.src = inlineSource;
+        turn.append(packaged);
+        for (const [index, source] of sources.entries()) {
+            const image = new Image();
+            image.alt = `Marley sleeve ${index + 1}`;
+            image.src = source;
+            turn.append(image);
+            await image.decode();
+        }
+        return window.ChatExporterEngine.exportConversationFull({
+            format: 'markdown', scroll: false, awaitStreaming: false, download: false
+        });
+    }, { sources: urls, inlineSource: `data:image/png;base64,${png.toString('base64')}` });
+
+    expect(result.files.map(file => file.path)).toContain('images/image-001.png');
+    expect(result.conversation.imageReport.cdnReadFailures).toBe(2);
+    for (const [index, url] of urls.entries()) expect(result.content).toContain(`![Marley sleeve ${index + 1}](${url})`);
+    expect(exporterRequests).toEqual([urls[0]]);
+    // WebKit can forward the expected access-control failure as a page error.
+    expect(errors.filter(error => !error.includes('due to access control checks.'))).toEqual([]);
+});
+
+test('a late image source is packaged and the fixture preserves an unresolved image element', async ({ page }) => {
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMwmHnmPwAFJwKVhZG1WQAAAABJRU5ErkJggg==', 'base64');
+    const errors = await mount(page, {
+        turns: `<div data-message-author-role="assistant"><p>Marley sleeve notes</p>
+            <img id="late-cover" alt="Late Marley sleeve">
+            <picture><source media="not all" srcset="/private-cover.png">
+                <img alt="Missing Marley sleeve" loading="lazy"></picture></div>`
+    });
+    await page.route('https://chatgpt.com/sleeve.png', route => route.fulfill({ contentType: 'image/png', body: png }));
+    const outcome = await page.evaluate(async () => {
+        setTimeout(() => { document.getElementById('late-cover').dataset.src = ' /sleeve.png '; }, 60);
+        const { filename, content, conversation } = await window.ChatExporterEngine.exportConversationFull({
+            format: 'markdown', scroll: false, awaitStreaming: false, download: false
+        });
+        return { filename, content, report: conversation.imageReport };
+    });
+    expect(outcome.filename).toMatch(/\.zip$/);
+    expect(outcome.content).toContain('![Late Marley sleeve](images/image-001.png)');
+    expect(outcome.content).toContain('[Image: Missing Marley sleeve]');
+    expect(outcome.report).toMatchObject({ lateSources: 1, embedded: 1, unavailable: 1 });
+    const dialog = page.getByRole('dialog', { name: 'Image export report' });
+    const download = page.waitForEvent('download');
+    await dialog.getByRole('button', { name: 'Download sanitized HTML fixture' }).click();
+    const fixture = await downloadedText(await download);
+    expect(fixture).toContain('Image 2 DOM (redacted)');
+    expect(fixture).toContain('<picture><source srcset=');
+    expect(fixture).toContain('<img alt="xxxxxxx xxxxxx xxxxxx" loading="lazy">');
+    expect(fixture).not.toMatch(/Marley|private-cover/);
+    expect(errors).toEqual([]);
+});
+
 test('text-only Markdown still downloads a plain file', async ({ page }) => {
     const errors = await mount(page, { turns: '<div data-message-author-role="user">Text only 👍</div>' });
     const downloading = page.waitForEvent('download');
@@ -472,6 +576,7 @@ function reversedTranscript(total, widgetImages = {}, { viewportHeight = 300, re
     const mounted = new Map();
     const widgetImages = ${JSON.stringify(widgetImages)};
     const loadedWidgets = new Set();
+    const shiftedWidgets = new Set();
     const loadingWidgets = new Map();
     let previousTop = scroller.scrollTop;
     const render = () => {
@@ -479,8 +584,9 @@ function reversedTranscript(total, widgetImages = {}, { viewportHeight = 300, re
         previousTop = scroller.scrollTop;
         const offset = scroller.scrollTop + scroller.scrollHeight - scroller.clientHeight;
         for (let i = 0; i < ${total}; i++) {
-            const visible = i * 100 < offset + scroller.clientHeight && i * 100 + 100 > offset;
             const graphic = widgetImages[i];
+            const position = i * 100 + (shiftedWidgets.has(i) ? graphic.shiftOnRemount : 0);
+            const visible = position < offset + scroller.clientHeight && position + 100 > offset;
             if (visible && forward && graphic?.loadOnForward && mounted.get(i)?.hasAttribute('data-widget-shell')) {
                 mounted.get(i).remove();
                 mounted.delete(i);
@@ -491,24 +597,35 @@ function reversedTranscript(total, widgetImages = {}, { viewportHeight = 300, re
                 const role = i % 2 ? 'assistant' : 'user';
                 const turn = document.createElement('div');
                 turn.setAttribute('data-turn-key', 'turn-' + i);
-                turn.style.cssText = 'position:absolute;left:0;right:0;height:100px;top:' + i * 100 + 'px';
+                turn.style.cssText = 'position:absolute;left:0;right:0;height:100px;top:' + position + 'px';
                 const unit = document.createElement('div');
                 unit.setAttribute('data-chatgpt-search-unit-key', 'turn-' + i + ':' + (i % 2 ? 2 : 0) + ':' + role);
                 unit.setAttribute('data-chatgpt-search-message-ids', 'm-' + i);
                 const text = document.createElement('p');
                 text.textContent = 'Message number ' + i + ' of the reversed transcript.';
                 if (graphic && !shell) {
-                    loadedWidgets.add(i);
+                    const remounted = loadedWidgets.has(i);
                     const card = document.createElement('div');
                     card.dataset.dComponent = 'card';
                     const image = document.createElement('img');
                     image.dataset.dComponent = 'svg';
                     image.alt = graphic.alt;
-                    image.src = 'data:image/svg+xml,' + encodeURIComponent(
-                        '<svg xmlns="http://www.w3.org/2000/svg" width="' + graphic.width +
-                        '" height="20"><rect width="100%" height="100%" fill="green"/></svg>'
-                    );
-                    card.append(text, image);
+                    if (!graphic.loadOnRemount || remounted) {
+                        image.src = 'data:image/svg+xml,' + encodeURIComponent(
+                            '<svg xmlns="http://www.w3.org/2000/svg" width="' + graphic.width +
+                            '" height="20"><rect width="100%" height="100%" fill="green"/></svg>'
+                        );
+                    }
+                    loadedWidgets.add(i);
+                    card.append(text);
+                    if (remounted && graphic.shiftOnRemount) {
+                        unit.setAttribute('data-chatgpt-search-message-ids', 'm-' + i + ' m-' + i);
+                        const frame = document.createElement('figure');
+                        frame.appendChild(image);
+                        card.appendChild(frame);
+                    } else {
+                        card.appendChild(image);
+                    }
                     unit.appendChild(card);
                 } else if (graphic?.loadAfterVisible) {
                     turn.removeAttribute('data-turn-key');
@@ -534,6 +651,7 @@ function reversedTranscript(total, widgetImages = {}, { viewportHeight = 300, re
                 inner.appendChild(turn);
                 mounted.set(i, turn);
             } else if (!visible && mounted.has(i)) {
+                if (graphic?.shiftOnRemount) shiftedWidgets.add(i);
                 clearTimeout(loadingWidgets.get(i));
                 loadingWidgets.delete(i);
                 mounted.get(i).remove();
@@ -551,6 +669,75 @@ function reversedTranscript(total, widgetImages = {}, { viewportHeight = 300, re
 })();
 </script></body></html>`;
 }
+
+for (const shiftOnRemount of [0, 180]) {
+    test(shiftOnRemount ? 'nearby image retries recover a remounted turn after the transcript reflows'
+        : 'a targeted image revisit recovers a widget image after its turn remounts', async ({ page }) => {
+        const total = 18;
+        const target = 9;
+        const payload = conversation(total);
+        for (let index = 0; index < total; index++) payload.mapping[`n${index}`].message.id = `m-${index}`;
+        payload.mapping[`n${target}`].message.metadata.model_dil_v2 = { fallbackMarkdown: 'Stored Marley sleeve notes' };
+        const errors = await mount(page, {
+            html: reversedTranscript(total, {
+                [target]: { alt: 'Marley archive sleeve', width: 40, loadOnRemount: true, shiftOnRemount }
+            }, { viewportHeight: 125 }),
+            payload
+        });
+        const result = await page.evaluate(async () => {
+            const scroller = document.getElementById('scroller');
+            const initialTop = scroller.scrollTop;
+            const { conversation, files } = await window.ChatExporterEngine.exportConversationFull({
+                format: 'markdown', renderQuiet: 10, scrollDelay: 65, historyWait: 30,
+                awaitStreaming: false, download: false, notify: false
+            });
+            return { messages: conversation.messages, report: conversation.imageReport, files: files.map(file => file.path),
+                scrollRestored: scroller.scrollTop === initialTop };
+        });
+        expect(result.messages).toHaveLength(total);
+        expect(result.messages[target].content).toContain('![Marley archive sleeve](data:image/png;base64,');
+        expect(result.report).toMatchObject({ observed: 1, embedded: 1, unavailable: 0,
+            lateSources: 1, imageSourcesRecoveredOnRevisit: 1 });
+        if (shiftOnRemount) expect(result.report.imageRevisitStops).toBeGreaterThan(1);
+        else expect(result.report.imageRevisitStops).toBe(1);
+        expect(result.files).toContain('images/image-001.png');
+        expect(result.scrollRestored).toBe(true);
+        expect(errors).toEqual([]);
+    });
+}
+
+test('a targeted image revisit also runs when the mounted widgets already cover the stored turns', async ({ page }) => {
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMwmHnmPwAFJwKVhZG1WQAAAABJRU5ErkJggg==', 'base64');
+    const payload = conversation(2);
+    payload.mapping.n1.message.metadata.model_dil_v2 = { fallbackMarkdown: 'Stored Marley album notes' };
+    const errors = await mount(page, { payload, turns: `
+        <div id="archive" style="overflow-y:auto;height:150px" data-app-action-timeline-scroll>
+            <div style="height:600px" data-message-author-role="user" data-message-id="${payload.mapping.n0.message.id}">Show the archive sleeve.</div>
+            <div style="height:250px" data-message-author-role="assistant" data-message-id="${payload.mapping.n1.message.id}">
+                <div data-d-component="card"><img id="sleeve" width="40" height="40" alt="Marley archive sleeve"></div>
+            </div>
+        </div>` });
+    await page.route('https://chatgpt.com/sleeve.png', route => route.fulfill({ contentType: 'image/png', body: png }));
+    const result = await page.evaluate(async () => {
+        const scroller = document.getElementById('archive');
+        scroller.addEventListener('scroll', () => {
+            if (scroller.scrollTop > 400) document.getElementById('sleeve').src = '/sleeve.png';
+        }, { once: true });
+        let sweepUpdates = 0;
+        const { conversation, files } = await window.ChatExporterEngine.exportConversationFull({
+            format: 'markdown', renderQuiet: 10, scrollDelay: 65, historyWait: 30,
+            awaitStreaming: false, download: false, notify: false,
+            onProgress: event => { if (event.phase === 'sweep') sweepUpdates++; }
+        });
+        return { report: conversation.imageReport, files: files.map(file => file.path),
+            sweepUpdates, scrollRestored: scroller.scrollTop === 0 };
+    });
+    expect(result.sweepUpdates).toBe(0);
+    expect(result.report).toMatchObject({ embedded: 1, unavailable: 0, imageRevisitStops: 1, imageSourcesRecoveredOnRevisit: 1 });
+    expect(result.files).toContain('images/image-001.png');
+    expect(result.scrollRestored).toBe(true);
+    expect(errors).toEqual([]);
+});
 
 test('signed-in ChatGPT: a sweep reads a column-reverse transcript from its oldest turn', async ({ page }) => {
     const total = 40;

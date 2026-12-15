@@ -145,6 +145,68 @@ test('signed image downloads omit credentials/referrers, and authenticated reque
     }
 });
 
+test('a signed CDN URL remains available when the browser blocks the image download', async t => {
+    const dom = page();
+    t.after(() => dom.window.close());
+    const url = 'https://cdn.example/cover.png?signature=fixture';
+    dom.window.fetch = backend(withImage(), input => {
+        if (input.includes('/files/download/')) return json({ download_url: url });
+        if (input === url) throw new TypeError('CORS blocked the image bytes');
+        return null;
+    });
+    const result = await extract(dom);
+    assert.ok(result.messages[0].content.includes(`![upload.png](${url})`));
+    assert.equal(result.imageReport.sourceLinks, 1);
+});
+
+test('the console keeps inline CDN links after one blocked browser read per CDN path', async t => {
+    const dom = page('https://chatgpt.com/?temporary-chat=true');
+    t.after(() => dom.window.close());
+    const message = dom.window.document.querySelector('[data-message-id="a"]');
+    const urls = ['one', 'two'].map(name => `https://images.openai.com/static-rsc-4/${name}?purpose=inline`);
+    for (const [index, url] of urls.entries()) {
+        const image = dom.window.document.createElement('img');
+        image.src = url;
+        image.alt = `Marley sleeve ${index + 1}`;
+        message.append(image);
+    }
+    const requests = [];
+    dom.window.fetch = async (url, init) => {
+        requests.push({ url, credentials: init.credentials });
+        throw new TypeError('CORS blocked the image bytes');
+    };
+
+    const result = await extract(dom);
+    assert.deepEqual(requests, [{ url: urls[0], credentials: 'omit' }]);
+    assert.equal(result.imageReport.cdnReadFailures, 2);
+    assert.equal(result.imageReport.sourceLinks, 2);
+    for (const url of urls) assert.ok(result.messages[1].content.includes(url));
+});
+
+for (const format of ['markdown', 'html', 'pdf']) {
+    test(`${format}: deferred image links escape the original URL`, async t => {
+        const dom = page('https://chatgpt.com/?temporary-chat=true');
+        t.after(() => dom.window.close());
+        const image = dom.window.document.createElement('img');
+        const url = 'https://cdn.example/cover (deluxe).png?label="Marley"&year=1977';
+        image.src = url;
+        image.alt = 'Album cover';
+        dom.window.document.querySelector('[data-message-id="a"]').append(image);
+        dom.window.fetch = async () => { throw new TypeError('CORS blocked the image bytes'); };
+
+        const result = await extract(dom, { format });
+        assert.equal(result.imageReport.sourceLinks, 1);
+        const content = result.messages[1].content;
+        if (format === 'markdown') {
+            assert.ok(content.includes('![Album cover](https://cdn.example/cover%20%28deluxe%29.png?label="Marley"&year=1977)'));
+        } else {
+            const exported = JSDOM.fragment(content).querySelector('img');
+            assert.equal(exported.getAttribute('src'), url);
+            assert.deepEqual(exported.getAttributeNames().sort(), ['alt', 'class', 'src']);
+        }
+    });
+}
+
 for (const url of ['javascript:alert(1)', 'file:///tmp/secret', 'data:image/png;base64,iVBORw==', 'http://cdn.example/image']) {
     test(`download endpoint cannot redirect image reads to ${url.split(':')[0]}`, async t => {
         const dom = page(); t.after(() => dom.window.close());
