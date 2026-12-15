@@ -6360,6 +6360,7 @@
                 `Detected but absent from exported content: ${report.notExported || 0}`,
                 `Load failures: ${report.loadFailures || 0}`,
                 `Capture failures: ${report.captureFailures || 0}`,
+                ...(!report.embedded && !bundledImages ? ['ZIP not created: no raster image bytes were available to package.'] : []),
                 'Only raster image data is packaged beside Markdown. Inline SVGs remain in the Markdown; source URLs cannot be packaged when the browser blocks pixel access.',
                 'Source URLs, image descriptions, and conversation content are omitted from this report.',
                 ...(grouped.size ? ['', 'Non-embedded image outcomes (matching reasons grouped):'] : []),
@@ -7054,7 +7055,7 @@
             return true;
         }
 
-        function showImageDiagnostic(doc, report) {
+        function showImageDiagnostic(doc, report, sanitizedFixture) {
             const dialog = doc.createElement('dialog');
             if (typeof dialog.showModal !== 'function') return false;
             dialog.setAttribute('data-chat-exporter-ui', '');
@@ -7086,6 +7087,13 @@
             close.style.cssText = 'padding:8px 14px;border:1px solid #a3a3a3;border-radius:7px;background:#fff;color:#161616;cursor:pointer';
             const status = doc.createElement('span');
             status.setAttribute('role', 'status');
+            const download = sanitizedFixture ? doc.createElement('button') : null;
+            if (download) {
+                download.textContent = 'Download sanitized HTML fixture';
+                download.style.cssText = close.style.cssText;
+                download.addEventListener('click', () => downloadFile(doc, sanitizedFixture,
+                    'chat-exporter-image-diagnostic-fixture.html', 'text/html;charset=utf-8'));
+            }
             copy.addEventListener('click', async () => {
                 try {
                     await doc.defaultView.navigator.clipboard.writeText(report);
@@ -7098,7 +7106,9 @@
             });
             close.addEventListener('click', () => dialog.close());
             dialog.addEventListener('close', () => dialog.remove(), { once: true });
-            actions.append(copy, close, status);
+            actions.append(copy);
+            if (download) actions.append(download);
+            actions.append(close, status);
             dialog.append(heading, explanation, field, actions);
             doc.body.append(dialog);
             dialog.showModal();
@@ -7157,7 +7167,9 @@
                 const report = imageDiagnosticReport(conversation, format, bundledImageCount);
                 console.warn(`[Chat Exporter] Image export report:\n${report}`);
                 if (options.notify !== false && !widgetDebug && conversation.complete !== false) {
-                    showImageDiagnostic(doc, report);
+                    const hasFixture = Array.isArray(conversation.widgetScanEvidence?.fixtureSamples);
+                    const fixture = hasFixture ? widgetDiagnosticFixture(conversation) : null;
+                    showImageDiagnostic(doc, report, fixture);
                 }
             }
             if (widgetDebug && options.notify !== false) {
