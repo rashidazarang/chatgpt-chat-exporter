@@ -866,19 +866,36 @@
                     Math.floor(limit(options.imageRasterizationAttempts, DEFAULT_IMAGE_RASTERIZATION_ATTEMPTS)))),
                 rasterizationRetryDelayMs: Math.min(2000, Math.max(0,
                     Math.floor(limit(options.imageRasterizationRetryDelayMs, DEFAULT_IMAGE_RASTERIZATION_RETRY_DELAY_MS)))),
-                imageReport: { observed: 0, embedded: 0, sourceLinks: 0, loadFailures: 0, captureFailures: 0, unavailable: 0 }
+                imageReport: { observed: 0, embedded: 0, sourceLinks: 0, loadFailures: 0, captureFailures: 0, unavailable: 0, notExported: 0, entries: [] }
             };
         }
 
-        function recordImageOutcome(budget, outcome, countObserved = false) {
+        function observeImage(budget) {
             const report = budget?.imageReport;
-            if (!report) return;
-            if (countObserved) report.observed++;
-            if (outcome && Object.prototype.hasOwnProperty.call(report, outcome)) report[outcome]++;
+            if (!report) return null;
+            const entry = { index: ++report.observed, outcome: 'pending', reason: '' };
+            report.entries.push(entry);
+            return entry;
+        }
+
+        function recordImageOutcome(budget, outcome) {
+            const report = budget?.imageReport;
+            if (report && Object.prototype.hasOwnProperty.call(report, outcome)) report[outcome]++;
+        }
+
+        function finishImageReport(budget, entry, outcome, reason) {
+            if (!entry || entry.outcome !== 'pending') return;
+            recordImageOutcome(budget, outcome);
+            entry.outcome = outcome;
+            entry.reason = reason;
         }
 
         function copyImageReport(budget) {
-            return { ...(budget?.imageReport || { observed: 0, embedded: 0, sourceLinks: 0, loadFailures: 0, captureFailures: 0, unavailable: 0 }) };
+            const report = budget?.imageReport || {
+                observed: 0, embedded: 0, sourceLinks: 0, loadFailures: 0,
+                captureFailures: 0, unavailable: 0, notExported: 0, entries: []
+            };
+            return { ...report, entries: [...(report.entries || [])] };
         }
 
         function isSafeEmbeddedImageSource(source, maxBytes = MAX_EMBEDDED_IMAGE_BYTES) {
@@ -980,7 +997,7 @@
         const MAX_WIDGET_SVG_LENGTH = 256_000;
 
         function mediaSource(element, budget) {
-            recordImageOutcome(budget, null, true);
+            const diagnostic = observeImage(budget);
             const direct = directMediaSource(element);
             const maxBytes = Math.min(budget.perImage, budget.remaining);
             // Keep inline widget SVG as vector data. Rasterizing it through a
@@ -988,7 +1005,7 @@
             if (matches(element, 'img[data-d-component="svg"]') &&
                 direct.length <= MAX_WIDGET_SVG_LENGTH && direct.length <= maxBytes && WIDGET_SVG_PREFIX.test(direct)) {
                 budget.remaining -= direct.length;
-                recordImageOutcome(budget, 'embedded');
+                finishImageReport(budget, diagnostic, 'embedded', 'Inline SVG retained as image data.');
                 return direct;
             }
             // Re-drawing a blob image through a canvas as PNG made a 1.7 MB
@@ -1001,7 +1018,7 @@
                 direct.length <= MAX_WIDGET_SVG_LENGTH && WIDGET_SVG_PREFIX.test(direct);
             if (budget.deferred && (pendingSvg || isPageBlob(direct, element))) {
                 const token = `${MARKER_PREFIX}MEDIA_${budget.deferred.size}__`;
-                budget.deferred.set(token, { url: direct, element, pendingSvg });
+                budget.deferred.set(token, { url: direct, element, pendingSvg, diagnostic });
                 return token;
             }
             let embedded = isSafeEmbeddedImageSource(direct, maxBytes) ? direct : '';
@@ -1009,7 +1026,7 @@
             if (!embedded && maxBytes > 0) embedded = canvasDataUrl(element, budget, rasterStatus);
             if (embedded) {
                 budget.remaining -= embeddedImageSize(embedded);
-                recordImageOutcome(budget, 'embedded');
+                finishImageReport(budget, diagnostic, 'embedded', 'Image bytes embedded.');
                 return embedded;
             }
             const imageNotReady = element.tagName?.toLowerCase() === 'img' &&
@@ -1017,17 +1034,20 @@
             const captureFailed = rasterStatus.blank || rasterStatus.failed || imageNotReady;
             if (captureFailed && budget.deferred && isSafeRemoteImageSource(direct)) {
                 const token = `${MARKER_PREFIX}MEDIA_${budget.deferred.size}__`;
-                budget.deferred.set(token, { url: direct, element, pendingRaster: true });
+                budget.deferred.set(token, { url: direct, element, pendingRaster: true, diagnostic });
                 return token;
             }
             const resolved = String(element.src || direct).trim();
             if (isSafeRemoteImageSource(resolved)) {
-                recordImageOutcome(budget, 'sourceLinks');
+                finishImageReport(budget, diagnostic, 'sourceLinks', imageNotReady
+                    ? 'Image was still loading; its source URL was retained.'
+                    : captureFailed ? 'Canvas could not provide readable pixels; its source URL was retained.'
+                        : 'Image bytes were not embedded; its source URL was retained.');
                 if (imageNotReady) recordImageOutcome(budget, 'loadFailures');
                 else if (captureFailed) recordImageOutcome(budget, 'captureFailures');
                 return resolved;
             }
-            recordImageOutcome(budget, 'unavailable');
+            finishImageReport(budget, diagnostic, 'unavailable', 'No portable image bytes or safe source URL were available.');
             if (imageNotReady) recordImageOutcome(budget, 'loadFailures');
             else if (captureFailed) recordImageOutcome(budget, 'captureFailures');
             return '';
@@ -4472,9 +4492,15 @@
                 .flatMap(turn => [...turn.widgets.values()].filter(widget => widget.content !== undefined)) : [];
             const allMessages = [...messages, ...fragments];
             const tokens = Array.from(deferred.keys()).filter(token => allMessages.some(message => String(message.content).includes(token)));
+            const usedTokens = new Set(tokens);
+            for (const [token, item] of deferred) {
+                if (!usedTokens.has(token)) {
+                    finishImageReport(budget, item.diagnostic, 'notExported', 'Image was detected but did not appear in exported content.');
+                }
+            }
             const resolved = new Map();
             for (const [index, token] of tokens.entries()) {
-                const { url, element, pendingSvg, pendingRaster } = deferred.get(token);
+                const { url, element, pendingSvg, pendingRaster, diagnostic } = deferred.get(token);
                 const maxBytes = Math.min(budget.perImage, budget.remaining);
                 let dataUrl = '';
                 if (maxBytes > 0) {
@@ -4503,15 +4529,19 @@
                 let source = dataUrl;
                 if (dataUrl) {
                     budget.remaining -= embeddedImageSize(dataUrl);
-                    recordImageOutcome(budget, 'embedded');
+                    finishImageReport(budget, diagnostic, 'embedded', 'Image bytes embedded after deferred capture.');
                 } else if (pendingRaster && isSafeRemoteImageSource(url)) {
                     // The page can display this URL without exposing its bytes to
                     // fetch. Keep it as an image link when CORS or canvas taint
                     // prevents an embedded copy.
                     source = url;
-                    recordImageOutcome(budget, 'sourceLinks');
+                    const reason = maxBytes <= 0 ? 'Image embedding budget was exhausted; the source URL was retained.' :
+                        element?.complete && element?.naturalWidth > 0
+                            ? 'Image loaded in ChatGPT, but the browser would not expose its pixels for embedding (often due to CORS). The source URL was retained.'
+                            : 'Image did not finish loading before capture; the source URL was retained.';
+                    finishImageReport(budget, diagnostic, 'sourceLinks', reason);
                 } else {
-                    recordImageOutcome(budget, 'unavailable');
+                    finishImageReport(budget, diagnostic, 'unavailable', 'Deferred image capture failed and no safe source URL could be retained.');
                     if (pendingRaster && !element?.complete) recordImageOutcome(budget, 'loadFailures');
                 }
                 resolved.set(token, { source });
@@ -4771,7 +4801,7 @@
                         continue;
                     }
 
-                    recordImageOutcome(imageBudget, null, true);
+                    const diagnostic = observeImage(imageBudget);
                     let embedded = null;
                     if (attachmentRequestTimeout(doc, imageOptions) > 0 && imageBudget.remaining > 0) {
                         embedded = await fetchEmbeddedImage(doc, descriptor, { ...imageOptions, maxEmbeddedImageBytes: Math.min(imageBudget.perImage, imageBudget.remaining) });
@@ -4789,16 +4819,18 @@
                     const needle = descriptor.fileId || name;
                     if (embedded) {
                         if (embedded.external) {
-                            recordImageOutcome(imageBudget, 'sourceLinks');
+                            finishImageReport(imageBudget, diagnostic, 'sourceLinks',
+                                'The cross-origin image bytes could not be read; the original CDN URL was kept.');
                             appendMessageEnrichment(message,
                                 `![${escapeMarkdownLinkText(name)}](${escapeMarkdownUrl(embedded.sourceUrl)})`, null, needle);
                         } else {
                             imageBudget.remaining -= embedded.size;
-                            recordImageOutcome(imageBudget, 'embedded');
+                            finishImageReport(imageBudget, diagnostic, 'embedded', 'Image bytes retrieved from ChatGPT and embedded.');
                             appendMessageEnrichment(message, `![${escapeMarkdownLinkText(name)}](${embedded.dataUrl})`, null, needle);
                         }
                     } else {
-                        recordImageOutcome(imageBudget, 'unavailable');
+                        finishImageReport(imageBudget, diagnostic, 'unavailable',
+                            'ChatGPT did not provide readable image bytes or a source URL.');
                         recordImageOutcome(imageBudget, 'loadFailures');
                         appendMessageEnrichment(message, `[Image: ${name}]`, null, needle);
                     }
@@ -5036,17 +5068,18 @@
                             shownOnPage--;
                             continue;
                         }
-                        recordImageOutcome(imageBudget, null, true);
+                        const diagnostic = observeImage(imageBudget);
                         let embedded = null;
                         if (attachmentRequestTimeout(doc, imageOptions) > 0 && imageBudget.remaining > 0) {
                             embedded = await fetchEmbeddedImage(doc, descriptor, { ...imageOptions, maxEmbeddedImageBytes: Math.min(imageBudget.perImage, imageBudget.remaining) });
                         }
                         if (embedded) {
                             const src = embedded.external ? embedded.sourceUrl : embedded.dataUrl;
-                            if (embedded.external) recordImageOutcome(imageBudget, 'sourceLinks');
+                            if (embedded.external) finishImageReport(imageBudget, diagnostic, 'sourceLinks',
+                                'The cross-origin image bytes could not be read; the original CDN URL was kept.');
                             else {
                                 imageBudget.remaining -= embedded.size;
-                                recordImageOutcome(imageBudget, 'embedded');
+                                finishImageReport(imageBudget, diagnostic, 'embedded', 'Image bytes retrieved from ChatGPT and embedded.');
                             }
                             const markdown = embedded.external
                                 ? `![${escapeMarkdownLinkText(name)}](${escapeMarkdownUrl(src)})`
@@ -5054,7 +5087,8 @@
                             const html = `<figure class="embedded-image"><img class="exported-media" src="${sanitizeHtml(src)}" alt="${sanitizeHtml(name)}"><figcaption>${sanitizeHtml(name)}</figcaption></figure>`;
                             appendMessageEnrichment(message, format === 'markdown' ? markdown : null, html, name);
                         } else {
-                            recordImageOutcome(imageBudget, 'unavailable');
+                            finishImageReport(imageBudget, diagnostic, 'unavailable',
+                                'ChatGPT did not provide readable image bytes or a source URL.');
                             recordImageOutcome(imageBudget, 'loadFailures');
                             const label = `[Image: ${name}]`;
                             const html = `<span class="media-placeholder">${sanitizeHtml(label)}</span>`;
@@ -6299,8 +6333,28 @@
 
         function imageReportSummary(report) {
             if (!report || report.observed === 0) return '';
-            return `${report.observed} observed; ${report.embedded} embedded; ${report.sourceLinks} kept as source links; ` +
-                `${report.loadFailures} load failure(s); ${report.captureFailures} capture failure(s); ${report.unavailable} unavailable`;
+            return `${report.observed} inspected; ${report.embedded} embedded; ${report.sourceLinks} source links (not attached); ` +
+                `${report.unavailable} unavailable; ${report.notExported || 0} not present in exported content; ` +
+                `${report.loadFailures} load failure(s); ${report.captureFailures} capture failure(s)`;
+        }
+
+        function imageDiagnosticReport(conversation, format, bundledImages) {
+            const report = conversation.imageReport || {};
+            const entries = (report.entries || []).filter(entry => entry.outcome !== 'embedded');
+            return [
+                `Chat Exporter ${conversation.version} · ${conversation.providerLabel} · ${format} · image report`,
+                `Images inspected: ${report.observed || 0}`,
+                `Embedded in Markdown: ${report.embedded || 0}`,
+                `Packaged image files: ${bundledImages}`,
+                `Source URLs retained (not attached): ${report.sourceLinks || 0}`,
+                `Unavailable: ${report.unavailable || 0}`,
+                `Detected but absent from exported content: ${report.notExported || 0}`,
+                `Load failures: ${report.loadFailures || 0}`,
+                `Capture failures: ${report.captureFailures || 0}`,
+                'Source URLs, image descriptions, and conversation content are omitted from this report.',
+                ...(entries.length ? ['', 'Images not embedded:'] : []),
+                ...entries.map(entry => `- Image ${entry.index}: ${entry.outcome}; ${entry.reason || 'No further detail available.'}`)
+            ].join('\n');
         }
 
         function incompleteNotice(conversation) {
@@ -6323,6 +6377,7 @@
                 `Chat Exporter ${conversation.version} · ${conversation.providerLabel} · ${format}`,
                 `Messages exported: ${conversation.messages.length} of ${conversation.expectedMessages}`,
                 `Payload message coverage: ${conversation.unreachedMessages === 0 && !conversation.unfinishedMessages && !conversation.unresolvedReports ? 'complete' : 'incomplete'}; ${conversation.unreachedMessages} messages unreached; unfinished response: ${conversation.unfinishedMessages ? 'yes' : 'no'}; unresolved reports: ${conversation.unresolvedReports}`,
+                ...(conversation.imageReport?.observed ? [`Image export: ${imageReportSummary(conversation.imageReport)}`] : []),
                 `Scroll scan: ${conversation.widgetScanStatus}`,
                 `Scroll steps: ${scan.scrollSteps}; viewport height: ${scan.viewportHeight ?? 'unknown'} px; widget retry pass: ${scan.retriedWidgetScan ? 'yes' : 'no'}`,
                 ...(scan.retriedWidgetScan ? [
@@ -6954,6 +7009,57 @@
             return true;
         }
 
+        function showImageDiagnostic(doc, report) {
+            const dialog = doc.createElement('dialog');
+            if (typeof dialog.showModal !== 'function') return false;
+            dialog.setAttribute('data-chat-exporter-ui', '');
+            dialog.setAttribute('aria-label', 'Image export report');
+            dialog.style.cssText = 'box-sizing:border-box;width:min(760px,94vw);max-height:90vh;padding:24px;' +
+                'border:1px solid #d97706;border-top:6px solid #d97706;border-radius:12px;' +
+                'background:#fff;color:#161616;box-shadow:0 12px 48px #0006;font:15px/1.5 system-ui,sans-serif';
+
+            const heading = doc.createElement('h2');
+            heading.textContent = 'Image export report';
+            heading.style.cssText = 'font:700 24px/1.2 system-ui,sans-serif;margin:0 0 12px;color:#92400e';
+            const explanation = doc.createElement('p');
+            explanation.textContent = 'Some images could not be packaged. Source URLs and image descriptions are omitted from this report.';
+            const field = doc.createElement('textarea');
+            field.setAttribute('aria-label', 'Image export diagnostic details');
+            field.readOnly = true;
+            field.rows = 18;
+            field.style.cssText = 'box-sizing:border-box;display:block;width:100%;padding:12px;border:1px solid #a3a3a3;' +
+                'border-radius:8px;background:#f5f5f5;color:#161616;font:13px/1.45 monospace;resize:vertical';
+            field.value = report;
+
+            const actions = doc.createElement('div');
+            actions.style.cssText = 'display:flex;align-items:center;gap:12px;margin-top:16px';
+            const copy = doc.createElement('button');
+            copy.textContent = 'Copy report';
+            copy.style.cssText = 'padding:8px 14px;border:1px solid #78350f;border-radius:7px;background:#92400e;color:#fff;font-weight:600;cursor:pointer';
+            const close = doc.createElement('button');
+            close.textContent = 'Close';
+            close.style.cssText = 'padding:8px 14px;border:1px solid #a3a3a3;border-radius:7px;background:#fff;color:#161616;cursor:pointer';
+            const status = doc.createElement('span');
+            status.setAttribute('role', 'status');
+            copy.addEventListener('click', async () => {
+                try {
+                    await doc.defaultView.navigator.clipboard.writeText(report);
+                    status.textContent = ' Report copied.';
+                } catch (error) {
+                    field.focus();
+                    field.select();
+                    status.textContent = ' Report selected. Use your keyboard shortcut to copy it.';
+                }
+            });
+            close.addEventListener('click', () => dialog.close());
+            dialog.addEventListener('close', () => dialog.remove(), { once: true });
+            actions.append(copy, close, status);
+            dialog.append(heading, explanation, field, actions);
+            doc.body.append(dialog);
+            dialog.showModal();
+            return true;
+        }
+
         function finishExport(doc, conversation, format, options) {
             if (conversation.messages.length === 0) {
                 const message = 'No messages found. The page structure may have changed.';
@@ -6968,8 +7074,10 @@
             let downloadContent = content;
             let mimeType = mimeFor(format);
             let files = [];
+            let bundledImageCount = 0;
             if (format === 'markdown' && options.bundleImages !== false) {
                 const bundle = bundleMarkdownImages(content, doc);
+                bundledImageCount = bundle.images.length;
                 if (bundle.images.length) {
                     content = bundle.content;
                     // Custom names must not introduce paths into the archive.
@@ -6991,13 +7099,19 @@
                 downloadFile(doc, downloadContent, filename, mimeType);
                 console.log(`[Chat Exporter] Exported ${conversation.messages.length} messages to ${filename}`);
             }
-            if ((conversation.imageReport?.loadFailures || conversation.imageReport?.unavailable || conversation.imageReport?.captureFailures) > 0) {
-                console.warn(`[Chat Exporter] Image capture report: ${imageReportSummary(conversation.imageReport)}.`);
-            }
 
             // A short file that looks whole is worse than a warning: say so, once,
             // where the reader will see it.
             const widgetDebug = conversation.widgetDebug ? widgetDebugArtifacts(conversation, format) : null;
+            const imageReport = conversation.imageReport;
+            const hasImageIssues = Boolean(imageReport && imageReport.observed > imageReport.embedded);
+            if (hasImageIssues) {
+                const report = imageDiagnosticReport(conversation, format, bundledImageCount);
+                console.warn(`[Chat Exporter] Image export report:\n${report}`);
+                if (options.notify !== false && !widgetDebug && conversation.complete !== false) {
+                    showImageDiagnostic(doc, report);
+                }
+            }
             if (widgetDebug && options.notify !== false) {
                 const unredacted = conversation.widgetDebugRedacted === false;
                 const notice = (conversation.complete === false ? `${incompleteNotice(conversation)} ` : '') +
