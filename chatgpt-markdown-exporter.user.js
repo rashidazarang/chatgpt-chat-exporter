@@ -7304,45 +7304,77 @@
             return true;
         }
 
-        function showImageDiagnostic(doc, report, sanitizedFixture) {
+        function showImageDiagnostic(doc, imageReport, bundledImageCount, report, sanitizedFixture) {
             const dialog = doc.createElement('dialog');
             if (typeof dialog.showModal !== 'function') return false;
+            const missing = imageReport.unavailable > 0;
+            const title = missing ? 'Some images are missing' : 'Export ready';
+            const accent = missing ? '#b45309' : '#1d4ed8';
             dialog.setAttribute('data-chat-exporter-ui', '');
-            dialog.setAttribute('aria-label', 'Image export report');
-            dialog.style.cssText = 'box-sizing:border-box;width:min(760px,94vw);max-height:90vh;padding:24px;' +
-                'border:1px solid #d97706;border-top:6px solid #d97706;border-radius:12px;' +
+            dialog.setAttribute('aria-label', title);
+            dialog.style.cssText = 'box-sizing:border-box;width:min(620px,94vw);max-height:90vh;padding:24px;' +
+                `border:1px solid #d4d4d4;border-top:5px solid ${accent};border-radius:12px;` +
                 'background:#fff;color:#161616;box-shadow:0 12px 48px #0006;font:15px/1.5 system-ui,sans-serif';
 
             const heading = doc.createElement('h2');
-            heading.textContent = 'Image export report';
-            heading.style.cssText = 'font:700 24px/1.2 system-ui,sans-serif;margin:0 0 12px;color:#92400e';
-            const explanation = doc.createElement('p');
-            explanation.textContent = 'Some images could not be packaged. Source URLs and image descriptions are omitted from this report.';
+            heading.textContent = title;
+            heading.style.cssText = 'font:700 24px/1.2 system-ui,sans-serif;margin:0 0 16px';
+
+            const counts = doc.createElement('dl');
+            counts.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,90px),1fr));gap:8px;margin:0 0 12px';
+            const included = bundledImageCount === null ? ['Embedded images', imageReport.embedded] :
+                ['Packaged image files', bundledImageCount];
+            for (const [label, count] of [included, ['Linked images', imageReport.sourceLinks], ['Missing images', imageReport.unavailable]]) {
+                const stat = doc.createElement('div');
+                stat.style.cssText = 'display:flex;flex-direction:column;justify-content:space-between;' +
+                    'padding:10px 12px;border:1px solid #e5e5e5;border-radius:8px;background:#fafafa';
+                const term = doc.createElement('dt');
+                term.textContent = label;
+                term.style.cssText = 'font-size:13px;color:#474747';
+                const value = doc.createElement('dd');
+                value.textContent = String(count);
+                value.style.cssText = 'margin:2px 0 0;font-size:23px;font-weight:650;line-height:1.2';
+                stat.append(term, value);
+                counts.append(stat);
+            }
+            dialog.append(heading, counts);
+            if (imageReport.sourceLinks > 0) {
+                const explanation = doc.createElement('p');
+                explanation.textContent = 'Linked images stay in the export and load when you’re online and their source links are still valid.';
+                explanation.style.cssText = 'margin:0 0 12px';
+                dialog.append(explanation);
+            }
+
+            const details = doc.createElement('details');
+            const summary = doc.createElement('summary');
+            summary.textContent = 'Technical details';
+            summary.style.cssText = 'cursor:pointer;font-weight:600';
             const field = doc.createElement('textarea');
             field.setAttribute('aria-label', 'Image export diagnostic details');
             field.readOnly = true;
-            field.rows = 18;
-            field.style.cssText = 'box-sizing:border-box;display:block;width:100%;padding:12px;border:1px solid #a3a3a3;' +
+            field.rows = 10;
+            field.style.cssText = 'box-sizing:border-box;display:block;width:100%;margin-top:8px;padding:12px;border:1px solid #a3a3a3;' +
                 'border-radius:8px;background:#f5f5f5;color:#161616;font:13px/1.45 monospace;resize:vertical';
             field.value = report;
 
             const actions = doc.createElement('div');
-            actions.style.cssText = 'display:flex;align-items:center;gap:12px;margin-top:16px';
+            actions.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px';
+            const secondaryButton = 'padding:8px 12px;border:1px solid #a3a3a3;border-radius:7px;background:#fff;color:#161616;cursor:pointer';
             const copy = doc.createElement('button');
             copy.textContent = 'Copy report';
-            copy.style.cssText = 'padding:8px 14px;border:1px solid #78350f;border-radius:7px;background:#92400e;color:#fff;font-weight:600;cursor:pointer';
+            copy.style.cssText = secondaryButton;
             const close = doc.createElement('button');
-            close.textContent = 'Close';
-            close.style.cssText = 'padding:8px 14px;border:1px solid #a3a3a3;border-radius:7px;background:#fff;color:#161616;cursor:pointer';
+            close.textContent = 'Done';
+            close.autofocus = true;
+            close.style.cssText = 'display:block;margin:16px 0 0 auto;padding:8px 16px;border:0;border-radius:7px;' +
+                `background:${accent};color:#fff;font-weight:600;cursor:pointer`;
             const status = doc.createElement('span');
             status.setAttribute('role', 'status');
-            const download = sanitizedFixture ? doc.createElement('button') : null;
-            if (download) {
-                download.textContent = 'Download sanitized HTML fixture';
-                download.style.cssText = close.style.cssText;
-                download.addEventListener('click', () => downloadFile(doc, sanitizedFixture,
-                    'chat-exporter-image-diagnostic-fixture.html', 'text/html;charset=utf-8'));
-            }
+            const download = doc.createElement('button');
+            download.textContent = 'Download redacted HTML fixture';
+            download.style.cssText = secondaryButton;
+            download.addEventListener('click', () => downloadFile(doc, sanitizedFixture,
+                'chat-exporter-image-diagnostic-fixture.html', 'text/html;charset=utf-8'));
             copy.addEventListener('click', async () => {
                 try {
                     await doc.defaultView.navigator.clipboard.writeText(report);
@@ -7355,10 +7387,9 @@
             });
             close.addEventListener('click', () => dialog.close());
             dialog.addEventListener('close', () => dialog.remove(), { once: true });
-            actions.append(copy);
-            if (download) actions.append(download);
-            actions.append(close, status);
-            dialog.append(heading, explanation, field, actions);
+            actions.append(copy, download, status);
+            details.append(summary, field, actions);
+            dialog.append(details, close);
             doc.body.append(dialog);
             dialog.showModal();
             return true;
@@ -7413,7 +7444,7 @@
                 const report = imageDiagnosticReport(conversation, format, bundledImageCount);
                 console.warn(`[Chat Exporter] Image export report:\n${report}`);
                 if (options.notify !== false && !widgetDebug && conversation.complete !== false) {
-                    showImageDiagnostic(doc, report, imageDiagnosticFixture(conversation, report));
+                    showImageDiagnostic(doc, imageReport, bundledImageCount, report, imageDiagnosticFixture(conversation, report));
                 }
             }
             if (widgetDebug && options.notify !== false) {

@@ -116,12 +116,16 @@ test('image-only failures offer a sanitized fixture and valid dark artwork is ex
     expect(result.imageReport.embedded).toBe(1);
     expect(result.imageReport.sourceLinks).toBe(1);
 
-    const dialog = page.getByRole('dialog', { name: 'Image export report' });
+    const dialog = page.getByRole('dialog', { name: 'Export ready' });
+    await expect(dialog.locator('dt').first()).toHaveText('Embedded images');
+    await expect(dialog.locator('dd')).toHaveText(['1', '1', '0']);
+    await expect(dialog.getByRole('textbox')).toBeHidden();
+    await dialog.getByText('Technical details', { exact: true }).click();
     const report = await dialog.getByRole('textbox').inputValue();
     expect(report).toContain('Raster images embedded: 1');
     expect(report).not.toContain('ZIP');
     const downloading = page.waitForEvent('download');
-    await dialog.getByRole('button', { name: 'Download sanitized HTML fixture' }).click();
+    await dialog.getByRole('button', { name: 'Download redacted HTML fixture' }).click();
     const diagnostic = await downloadedText(await downloading);
     expect(diagnostic).toContain('Image 2 DOM (redacted)');
     expect(diagnostic).toContain('data-d-component="card"');
@@ -163,6 +167,13 @@ test('a CDN image can display with HTTP 200 while the exporter must keep its sou
     expect(result.files.map(file => file.path)).toContain('images/image-001.png');
     expect(result.conversation.imageReport.cdnReadFailures).toBe(2);
     for (const [index, url] of urls.entries()) expect(result.content).toContain(`![Marley sleeve ${index + 1}](${url})`);
+    const dialog = page.getByRole('dialog', { name: 'Export ready' });
+    await expect(dialog.locator('dt')).toHaveText(['Packaged image files', 'Linked images', 'Missing images']);
+    await expect(dialog.locator('dd')).toHaveText(['1', '2', '0']);
+    await expect(dialog.getByText(/Linked images stay in the export/)).toBeVisible();
+    await expect(dialog.getByRole('button', { name: 'Copy report' })).toBeHidden();
+    await dialog.getByRole('button', { name: 'Done' }).click();
+    await expect(dialog).toBeHidden();
     expect(exporterRequests).toEqual([urls[0]]);
     // WebKit can forward the expected access-control failure as a page error.
     expect(errors.filter(error => !error.includes('due to access control checks.'))).toEqual([]);
@@ -188,9 +199,11 @@ test('a late image source is packaged and the fixture preserves an unresolved im
     expect(outcome.content).toContain('![Late Marley sleeve](images/image-001.png)');
     expect(outcome.content).toContain('[Image: Missing Marley sleeve]');
     expect(outcome.report).toMatchObject({ lateSources: 1, embedded: 1, unavailable: 1 });
-    const dialog = page.getByRole('dialog', { name: 'Image export report' });
+    const dialog = page.getByRole('dialog', { name: 'Some images are missing' });
+    await expect(dialog.locator('dd')).toHaveText(['1', '0', '1']);
+    await dialog.getByText('Technical details', { exact: true }).click();
     const download = page.waitForEvent('download');
-    await dialog.getByRole('button', { name: 'Download sanitized HTML fixture' }).click();
+    await dialog.getByRole('button', { name: 'Download redacted HTML fixture' }).click();
     const fixture = await downloadedText(await download);
     expect(fixture).toContain('Image 2 DOM (redacted)');
     expect(fixture).toContain('<picture><source srcset=');
