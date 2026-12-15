@@ -869,6 +869,31 @@
             }
         }
 
+        function canvasLooksBlank(context, width, height) {
+            if (typeof context?.getImageData !== 'function') return false;
+            try {
+                // ChatGPT sometimes exposes image elements before their decoded
+                // pixels are ready. Drawing one of those images can succeed but
+                // produce an opaque black rectangle. Sample across the image and
+                // reject only canvases that are uniformly transparent or black.
+                let blankSamples = 0;
+                const sampleCount = 3;
+                for (let row = 0; row < sampleCount; row++) {
+                    for (let column = 0; column < sampleCount; column++) {
+                        const x = Math.min(width - 1, Math.floor((column + 0.5) * width / sampleCount));
+                        const y = Math.min(height - 1, Math.floor((row + 0.5) * height / sampleCount));
+                        const pixel = context.getImageData(x, y, 1, 1).data;
+                        if (pixel[3] < 8 || (pixel[0] <= 12 && pixel[1] <= 12 && pixel[2] <= 12)) blankSamples++;
+                    }
+                }
+                return blankSamples === sampleCount * sampleCount;
+            } catch (error) {
+                // A tainted canvas cannot be inspected; canvasDataUrl will also
+                // fail to serialize it and the original remote URL remains usable.
+                return false;
+            }
+        }
+
         function canvasDataUrl(element, budget) {
             try {
                 const CanvasRenderingContext2D = element.ownerDocument?.defaultView?.CanvasRenderingContext2D;
@@ -890,6 +915,7 @@
                 canvas.width = width;
                 canvas.height = height;
                 context.drawImage(element, 0, 0, width, height);
+                if (canvasLooksBlank(context, width, height)) return '';
                 const value = canvas.toDataURL('image/png');
                 return isSafeEmbeddedImageSource(value, maxBytes) ? value : '';
             } catch (error) {
@@ -925,6 +951,14 @@
 
         function mediaSource(element, budget) {
             const direct = directMediaSource(element);
+            const maxBytes = Math.min(budget.perImage, budget.remaining);
+            // Keep inline widget SVG as vector data. Rasterizing it through a
+            // canvas loses CSS/currentColor styling and can turn charts black.
+            if (matches(element, 'img[data-d-component="svg"]') &&
+                direct.length <= MAX_WIDGET_SVG_LENGTH && direct.length <= maxBytes && WIDGET_SVG_PREFIX.test(direct)) {
+                budget.remaining -= direct.length;
+                return direct;
+            }
             // Re-drawing a blob image through a canvas as PNG made a 1.7 MB
             // generated image 2.3 MB, and 20 of them spent the whole image budget
             // before the uploads (verified live 2026-09-27). An export that can
@@ -938,7 +972,6 @@
                 budget.deferred.set(token, { url: direct, element, pendingSvg });
                 return token;
             }
-            const maxBytes = Math.min(budget.perImage, budget.remaining);
             let embedded = isSafeEmbeddedImageSource(direct, maxBytes) ? direct : '';
             if (!embedded && maxBytes > 0) embedded = canvasDataUrl(element, budget);
             if (embedded) {
@@ -4340,7 +4373,7 @@
         }
 
         // Embed deferred media that appears in the export. Blob bytes are read
-        // directly and generated SVGs go through canvas.
+        // directly; an oversized inline SVG may still use the raster fallback.
         async function resolveDeferredMedia(messages, budget, doc, format, onImage, debugEntries) {
             const deferred = budget?.deferred;
             if (!deferred || deferred.size === 0) return;
