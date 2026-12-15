@@ -6780,7 +6780,7 @@
             const decode = win?.atob?.bind(win) || (typeof atob === 'function' ? atob : null);
             if (!decode) return { content, images };
 
-            const tokens = /^([ \t>]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)*)(`{3,}|~{3,})([^\n]*)(?:\n|$)|(`+)|(!\[)|<(\/?)(small|pre|code)\b[^<>\n]*>/gmi;
+            const tokens = /^([ \t>]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)*)(`{3,}|~{3,})([^\n]*)(?:\n|$)|(`+)|(!\[)|<(\/?)(small|pre|code)\b[^<>\n]*>|(<img\b[^<>\n]*>)/gmi;
             const html = [];
             const parts = [];
             let fence = null;
@@ -6791,9 +6791,27 @@
                 while (offset > 0 && content[--offset] === '\\') slashes++;
                 return slashes % 2 === 1;
             };
+            const bundleSource = normalized => {
+                if (!isSafeEmbeddedImageSource(normalized, Infinity)) return null;
+                let image = bySource.get(normalized);
+                if (image) return image;
+                try {
+                    const binary = decode(normalized.slice(normalized.indexOf(',') + 1));
+                    const data = new Uint8Array(binary.length);
+                    for (let i = 0; i < binary.length; i++) data[i] = binary.charCodeAt(i);
+                    const subtype = /^data:image\/([^;]+)/i.exec(normalized)[1].toLowerCase();
+                    const extension = /^jpe?g$/.test(subtype) ? 'jpg' : subtype;
+                    image = { path: 'images/image-' + String(images.length + 1).padStart(3, '0') + '.' + extension, data };
+                    images.push(image);
+                    bySource.set(normalized, image);
+                    return image;
+                } catch (error) {
+                    return null;
+                }
+            };
             let token;
             while ((token = tokens.exec(content))) {
-                const [, indentation, fenceRun, info, ticks, imageStart, closingTag, tag] = token;
+                const [, indentation, fenceRun, info, ticks, imageStart, closingTag, tag, imageTag] = token;
                 const offset = token.index;
                 if (offset < inlineEnd) continue;
                 if (tag) {
@@ -6801,6 +6819,19 @@
                         if (!closingTag) html.push(tag.toLowerCase());
                         else if (html.at(-1) === tag.toLowerCase()) html.pop();
                     }
+                    continue;
+                }
+                if (imageTag) {
+                    if (fence || html.length || escaped(offset)) continue;
+                    const sourceAttribute = /\bsrc\s*=\s*(["'])(.*?)\1/i.exec(imageTag);
+                    if (!sourceAttribute) continue;
+                    const source = sourceAttribute[2];
+                    const normalizedSource = source.replace(/\s/g, '').replace(/&amp;/g, '&');
+                    const image = bundleSource(normalizedSource);
+                    if (!image) continue;
+                    const sourceStart = offset + sourceAttribute.index + sourceAttribute[0].indexOf(source);
+                    parts.push(content.slice(written, sourceStart), image.path);
+                    written = sourceStart + source.length;
                     continue;
                 }
                 // Reasoning recaps are raw HTML with <br> line breaks. Their literal
