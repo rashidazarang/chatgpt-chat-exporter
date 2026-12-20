@@ -6031,14 +6031,15 @@
             // messages. Sweeping up from the newest message loads each batch on
             // the way, and positions measured from the bottom never move when
             // history is prepended above them.
-            const awaitOlderHistory = async (scroller, retry, oldestTarget) => {
+            const awaitOlderHistory = async (scroller, retry, oldestTarget, until = Infinity) => {
                 const height = scroller.scrollHeight;
                 const oldest = oldestObservedAssistant;
                 emitProgress(describe('history'));
                 let quietSince = now(win);
-                while (now(win) - quietSince < historyWait && !(retry ? widgetRetryExpired() : outOfTime())) {
+                while (now(win) < until && now(win) - quietSince < historyWait &&
+                    !(retry ? widgetRetryExpired() : outOfTime())) {
                     scroller.scrollTop = scrollRange(scroller).top;
-                    await wait(Math.min(scrollDelay, 250));
+                    await wait(Math.min(scrollDelay, 250, Math.max(0, until - now(win))));
                     if (state.renderedInterfaces) capture();
                     // A virtualizer can replace reserved space with actual turns
                     // without changing scrollHeight.
@@ -6170,16 +6171,17 @@
                 const prefix = missingWidgetPrefix();
                 if (olderHistoryRetry || !prefix.length || scrollSteps >= maxScrollSteps || widgetRetryExpired()) return scroller;
                 olderHistoryRetry = true;
-                // Go straight to the loading edge regardless of the scroll
-                // convention, then sweep only until this missing prefix is filled.
+                // Hold the loading edge for older batches. Reserve half the
+                // remaining time for targeted retries and any final sweep.
+                const started = now(win);
+                const until = started + (deadline - started) / 2;
                 scroller.scrollTop = scrollRange(scroller).top;
                 await captureScrollStop(scroller, true);
-                while (!state.renderedInterfaces.has(prefix[0]) && !widgetRetryExpired() &&
-                    await awaitOlderHistory(scroller, true, prefix[0])) {
+                while (!state.renderedInterfaces.has(prefix[0]) && now(win) < until &&
+                    await awaitOlderHistory(scroller, true, prefix[0], until)) {
                     capture();
                 }
-                const stillMissing = () => prefix.some(id => !state.renderedInterfaces.has(id));
-                return stillMissing() && !widgetRetryExpired() ? sweepDownward(scroller, true, stillMissing) : scroller;
+                return scroller;
             };
 
             if (state.renderedInterfaces) capture();

@@ -1040,6 +1040,45 @@ test('widget retry skips captured ranges and recovers gaps within the scroll ste
     expect(errors).toEqual([]);
 });
 
+test('an unresolved oldest widget leaves scroll steps for a targeted retry later in the transcript', async ({ page }) => {
+    const total = 24;
+    const target = 15;
+    const payload = conversation(total);
+    const widgetImages = {};
+    for (let index = 0; index < total; index++) {
+        const { message } = payload.mapping[`n${index}`];
+        message.id = `m-${index}`;
+        if (index % 2 === 0) continue;
+        message.metadata.model_dil_v2 = { fallbackMarkdown: 'Stored Marley album notes' };
+        if (index !== 1) widgetImages[index] = {
+            alt: `Marley sleeve ${index}`, width: 30 + index, loadOnForward: index === target
+        };
+    }
+    const errors = await mount(page, {
+        html: reversedTranscript(total, widgetImages, { viewportHeight: 140 }),
+        payload
+    });
+    const result = await page.evaluate(async () => {
+        const { conversation } = await window.ChatExporterEngine.exportConversationFull({
+            format: 'markdown', renderQuiet: 15, scrollDelay: 65, historyWait: 30, maxScrollSteps: 32,
+            awaitStreaming: false, download: false, notify: false
+        });
+        return {
+            messages: conversation.messages.map(message => message.content),
+            missing: conversation.missingWidgetSnapshots?.map(issue => issue.branchPosition),
+            scan: conversation.widgetScanEvidence,
+            restored: document.getElementById('scroller').scrollTop === 0
+        };
+    });
+    expect(result.messages).toHaveLength(total);
+    expect(result.messages[target]).toContain(`![Marley sleeve ${target}]`);
+    expect(result.missing).toEqual([2]);
+    expect(result.scan.olderHistoryRetry).toBe(true);
+    expect(result.scan.targetedWidgetRanges).toBeGreaterThan(0);
+    expect(result.restored).toBe(true);
+    expect(errors).toEqual([]);
+});
+
 test('chatgpt 2026 transcript: the userscript launcher exports it under strict CSP', async ({ page }) => {
     const errors = await mount(page, { html: await transcript2026(), script: 'chatgpt-markdown-exporter.user.js', strict: true });
     await expect(page.locator('#chat-exporter-launcher')).toBeVisible();
