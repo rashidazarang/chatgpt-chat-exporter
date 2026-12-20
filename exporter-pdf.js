@@ -4051,7 +4051,8 @@
             const maxScrollSteps = options.maxScrollSteps ?? DEFAULT_MAX_SCROLL_STEPS;
             const historyWait = options.historyWait ?? HISTORY_WAIT;
             const win = getWindow(doc);
-            const wait = ms => new Promise(resolve => (win?.setTimeout || setTimeout)(resolve, ms));
+            const setTimer = win?.setTimeout?.bind(win) || setTimeout;
+            const wait = ms => new Promise(resolve => setTimer(resolve, ms));
 
             const container = options.scroll === false ? null : findScrollContainer(doc, provider);
 
