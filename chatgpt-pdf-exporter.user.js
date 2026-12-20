@@ -57,6 +57,7 @@
         // ChatGPT loads history in batches that arrived 1-6 s apart on a real
         // conversation (verified live 2026-09-27).
         const HISTORY_WAIT = 8000;
+        const SCROLL_CONTAINER_WAIT = 1200;
 
         // Wall-clock cap on reading the page's own image files after a sweep.
         // They are local, so this only guards against a read that never returns.
@@ -5437,25 +5438,42 @@
                 .sort((a, b) => (a.bottom - a.top) - (b.bottom - b.top));
         }
 
-        function findScrollContainer(doc, provider) {
+        function findScrollContainer(doc, provider, messages = findMessages(doc, provider)) {
             const win = getWindow(doc);
-            const probe = findMessages(doc, provider)[0];
-            let node = probe ? probe.parentElement : null;
-
-            while (node && node !== doc.body && node !== doc.documentElement) {
-                if (node.scrollHeight > node.clientHeight + 10) {
-                    let overflowY = '';
-                    try {
-                        overflowY = win?.getComputedStyle?.(node)?.overflowY || '';
-                    } catch (error) {
-                        // Fall through: a scrollable-looking node is still usable.
-                    }
-                    if (!overflowY || /(auto|scroll|overlay)/.test(overflowY)) return node;
+            const root = doc.scrollingElement || doc.documentElement;
+            const timelines = new Set(provider.id === 'chatgpt' ? queryAll(doc, '[data-app-action-timeline-scroll]') : []);
+            const coverage = new Map();
+            for (const message of messages) {
+                for (let node = message.parentElement; node && node !== root && node !== doc.documentElement; node = node.parentElement) {
+                    coverage.set(node, (coverage.get(node) || 0) + 1);
                 }
-                node = node.parentElement;
+            }
+            for (const timeline of timelines) {
+                if (!coverage.has(timeline)) coverage.set(timeline, 0);
             }
 
-            const root = doc.scrollingElement || doc.documentElement;
+            // A pinned or duplicated turn can sit outside the scrolling transcript.
+            // Prefer the container shared by the most mounted turns.
+            let container = null;
+            let bestCoverage = -1;
+            for (const [node, count] of coverage) {
+                const timeline = timelines.has(node);
+                if (node.clientHeight <= 0 || node.scrollHeight - node.clientHeight <= (timeline ? 0 : 10)) continue;
+                if (count < bestCoverage || (count === bestCoverage && (!timeline || timelines.has(container)))) continue;
+                let overflowY = '';
+                try {
+                    overflowY = win?.getComputedStyle?.(node)?.overflowY || '';
+                } catch (error) {
+                    // The dimensions still identify a scrollable-looking element.
+                }
+                // A marked timeline can scroll through scrollTop even when its
+                // CSS hides overflow. Clipping does not provide that scroll range.
+                if (overflowY && !['auto', 'scroll', 'overlay'].includes(overflowY) && !(timeline && overflowY === 'hidden')) continue;
+                container = node;
+                bestCoverage = count;
+            }
+            if (container) return container;
+
             return root && root.scrollHeight > root.clientHeight + 10 ? root : null;
         }
 
@@ -5661,11 +5679,9 @@
             const win = getWindow(doc);
             const wait = ms => new Promise(resolve => (win?.setTimeout || setTimeout)(resolve, ms));
 
-            const container = options.scroll === false ? null : findScrollContainer(doc, provider);
-
             const emitProgress = event => emitSafely(options, event);
 
-            const state = { seen: new Set(), messages: [], container, lines: 0, imageBudget: options.imageBudget,
+            const state = { seen: new Set(), messages: [], container: null, lines: 0, imageBudget: options.imageBudget,
                 widgetDebugEntries: options.widgetDebugEntries,
                 redactWidgetDebug: options.redactWidgetDebug,
                 renderedInterfaces: options.interfacePayload ? new Map() : null,
@@ -5883,6 +5899,8 @@
             const settled = options.awaitStreaming === false
                 ? true
                 : await awaitStreamingSettled(doc, provider, wait, outOfTime);
+            let container = options.scroll === false ? null : findScrollContainer(doc, provider);
+            state.container = container;
 
             // Replaces a container that client-side navigation swapped out from
             // under the sweep; writes to a detached node go nowhere.
@@ -6165,6 +6183,17 @@
             };
 
             if (state.renderedInterfaces) capture();
+            if (!container && options.scroll !== false && needsWidgetRecovery()) {
+                // The timeline can finish mounting after the payload and visible
+                // turns are ready. Recheck it before falling back to stored widgets.
+                const until = Math.min(deadline, now(win) + SCROLL_CONTAINER_WAIT);
+                while (!container && now(win) < until) {
+                    await wait(Math.min(100, Math.max(0, until - now(win))));
+                    const mounted = messageSelector ? findMessageCandidates(doc, messageSelector) : undefined;
+                    container = findScrollContainer(doc, provider, mounted);
+                }
+                state.container = container;
+            }
             if (container && (!allAssistantsInspected() || state.imageBudget.pendingImageSources.size)) {
                 const originalTop = container.scrollTop;
                 let scroller = container;
@@ -6641,7 +6670,7 @@
                 `Payload message coverage: ${conversation.unreachedMessages === 0 && !conversation.unfinishedMessages && !conversation.unresolvedReports ? 'complete' : 'incomplete'}; ${conversation.unreachedMessages} messages unreached; unfinished response: ${conversation.unfinishedMessages ? 'yes' : 'no'}; unresolved reports: ${conversation.unresolvedReports}`,
                 ...(conversation.imageReport?.observed ? [`Image export: ${imageReportSummary(conversation.imageReport)}`] : []),
                 `Scroll scan: ${conversation.widgetScanStatus}`,
-                `Scroll steps: ${scan.scrollSteps}; viewport height: ${scan.viewportHeight ?? 'unknown'} px; widget retry pass: ${scan.retriedWidgetScan ? 'yes' : 'no'}`,
+                `Scroll steps: ${scan.scrollSteps}; viewport height: ${scan.viewportHeight === undefined ? 'unknown' : `${scan.viewportHeight} px`}; widget retry pass: ${scan.retriedWidgetScan ? 'yes' : 'no'}`,
                 ...(scan.retriedWidgetScan ? [
                     `Widget retry steps: ${scan.widgetRetrySteps}; targeted ranges visited: ${scan.targetedWidgetRanges}; widget snapshots recovered on retry: ${scan.widgetRetryRecovered}; widget loading waits: ${scan.widgetLoadingWaits}`
                 ] : []),

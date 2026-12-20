@@ -775,6 +775,49 @@ test('signed-in ChatGPT: a sweep reads a column-reverse transcript from its olde
     expect(errors).toEqual([]);
 });
 
+for (const scenario of ['a pinned message outside the timeline', 'a programmatically scrolling timeline', 'a delayed scroll viewport']) {
+    test(`widget export finds the conversation scroller with ${scenario}`, async ({ page }) => {
+        const total = 8;
+        const payload = conversation(total);
+        for (let index = 0; index < total; index++) payload.mapping[`n${index}`].message.id = `m-${index}`;
+        payload.mapping.n3.message.metadata.model_dil_v2 = { fallbackMarkdown: 'Stored Marley album notes' };
+        const widgetImages = { 3: { alt: 'Marley archive sleeve', width: 40 } };
+        let html = reversedTranscript(total, widgetImages, { viewportHeight: 125 });
+        if (scenario === 'a pinned message outside the timeline') {
+            html = html.replace('<main>', '<aside><div data-message-author-role="user">Pinned preview</div></aside><main>');
+        } else {
+            html = html.replace('overflow-y:auto', scenario === 'a delayed scroll viewport' ? 'overflow-y:clip' : 'overflow-y:hidden');
+        }
+        const errors = await mount(page, { html, payload });
+        const result = await page.evaluate(async delayed => {
+            const scroller = document.getElementById('scroller');
+            let starts = 0;
+            let sweepUpdates = 0;
+            const exported = await window.ChatExporterEngine.exportConversationFull({
+                format: 'markdown', renderQuiet: 10, scrollDelay: 65, historyWait: 30,
+                awaitStreaming: false, download: false, notify: false,
+                onProgress: event => {
+                    if (delayed && event.phase === 'start' && ++starts === 2) {
+                        setTimeout(() => { scroller.style.overflowY = 'auto'; }, 100);
+                    }
+                    if (event.phase === 'sweep') sweepUpdates++;
+                }
+            });
+            return { complete: exported.conversation.complete, count: exported.conversation.messages.length,
+                content: exported.content, missing: exported.conversation.missingWidgetSnapshots?.length ?? 0,
+                sweepUpdates, restored: scroller.scrollTop === 0 };
+        }, scenario === 'a delayed scroll viewport');
+
+        expect(result.count).toBe(total);
+        expect(result.sweepUpdates).toBeGreaterThan(0);
+        expect(result.missing).toBe(0);
+        expect(result.content).toContain('![Marley archive sleeve](images/image-001.png)');
+        expect(result.complete).toBe(true);
+        expect(result.restored).toBe(true);
+        expect(errors).toEqual([]);
+    });
+}
+
 test('signed-in Markdown downloads include images from off-screen widgets missing from the stored reply', async ({ page }) => {
     const payload = conversation(8);
     for (const [node, { message }] of Object.entries(payload.mapping)) {
