@@ -373,3 +373,19 @@ test('generated-file links trim trailing punctuation in linear time', { timeout:
     assert.equal(result.messages[1].attachments[0].sandboxPath, '/mnt/data/report.csv');
     assert.equal(result.messages[1].attachments[1].sandboxPath, `/mnt/data/${'!'.repeat(60000)}x`);
 });
+
+test('wait binds window.setTimeout so strict WebIDL receivers do not throw (#61)', { timeout: 5000 }, async t => {
+    const dom = page(); t.after(() => dom.window.close());
+    const nativeSetTimeout = dom.window.setTimeout;
+    let calls = 0;
+    dom.window.setTimeout = function strictSetTimeout(fn, ms, ...args) {
+        if (this !== dom.window) {
+            throw new TypeError("'setTimeout' called on an object that does not implement interface Window.");
+        }
+        calls++;
+        return nativeSetTimeout.call(this, fn, Math.min(ms, 1), ...args);
+    };
+    const result = await extract(dom, { sourceFromPayload: false, awaitStreaming: true });
+    assert.equal(result.messages.length, 2);
+    assert.ok(calls > 0, 'expected awaitStreamingSettled to invoke window.setTimeout');
+});
