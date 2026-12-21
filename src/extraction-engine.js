@@ -112,6 +112,7 @@
     const ATTACHMENT_MAX_DURATION = 180000;
     const MAX_EMBEDDED_IMAGE_BYTES = 20 * 1024 * 1024;
     const MAX_TOTAL_EMBEDDED_IMAGE_BYTES = 50 * 1024 * 1024;
+    const IMAGE_BODY_TOO_LARGE = Symbol('image body exceeds byte limit');
     const DEFAULT_IMAGE_RASTERIZATION_ATTEMPTS = 3;
     const DEFAULT_IMAGE_RASTERIZATION_RETRY_DELAY_MS = 100;
 
@@ -4339,9 +4340,9 @@
         const contentType = String(response.headers?.get?.('content-type') || '');
         if (/application\/json/i.test(contentType)) return readJsonBody(response);
         const declaredSize = Number(response.headers?.get?.('content-length') || 0);
-        if (declaredSize > maxBytes) {
+        if (maxBytes <= 0 || declaredSize > maxBytes) {
             await response.body?.cancel?.();
-            return null;
+            return IMAGE_BODY_TOO_LARGE;
         }
 
         // Count bytes as they arrive; checking only after arrayBuffer() allowed
@@ -4357,7 +4358,7 @@
                     size += value.byteLength;
                     if (size > maxBytes) {
                         await reader.cancel();
-                        return null;
+                        return IMAGE_BODY_TOO_LARGE;
                     }
                     chunks.push(value);
                 }
@@ -4373,44 +4374,82 @@
             }
         }
         const bytes = new Uint8Array(await response.arrayBuffer());
-        return bytes.byteLength <= maxBytes ? bytes : null;
+        return bytes.byteLength <= maxBytes ? bytes : IMAGE_BODY_TOO_LARGE;
     }
 
-    async function fetchEmbeddedImage(doc, descriptor, options) {
-        if (!descriptor.fileId) return null;
-        let timeout = attachmentRequestTimeout(doc, options);
-        if (timeout <= 0) return null;
-        const maxBytes = options.maxEmbeddedImageBytes ?? MAX_EMBEDDED_IMAGE_BYTES;
-        const endpoint = `/backend-api/files/download/${encodeURIComponent(descriptor.fileId)}?inline=true`;
-        // The same private API behind the same session: without the bearer
-        // token this hands back the signed-out shape rather than the file.
-        let response = await fetchWithTimeout(doc, endpoint, {
+    function storedImageRequestFailure(response) {
+        if (response?.ok) return '';
+        return Number.isInteger(response?.status) && response.status >= 100 && response.status <= 599
+            ? `ChatGPT returned HTTP ${response.status} for the stored image.`
+            : 'The stored image request timed out or failed to complete.';
+    }
+
+    async function fetchPayloadImage(doc, descriptor, options) {
+        if (!descriptor.fileId) return { reason: 'The stored image record did not include a file ID.' };
+        const timeout = attachmentRequestTimeout(doc, options);
+        const timeLimitReason = 'The time limit for stored image downloads was reached.';
+        if (timeout <= 0) return { reason: timeLimitReason };
+        const budget = options.imageBudget;
+        const maxBytes = Math.min(budget.perImage, budget.remaining);
+        const sizeReason = budget.remaining < budget.perImage
+            ? 'The image exceeded the remaining space in the export’s image byte budget.'
+            : 'The image exceeded the per-image byte limit.';
+        if (maxBytes <= 0) return { reason: sizeReason };
+        const request = (url, requestTimeout) => fetchWithTimeout(doc, url, {
             headers: chatGptAuthHeaders(options.chatGptAuth)
-        }, timeout, response => readImageBody(response, maxBytes));
-        if (!response?.ok) return null;
+        }, requestTimeout, response => readImageBody(response, maxBytes));
+        const endpoint = `/backend-api/files/download/${encodeURIComponent(descriptor.fileId)}?inline=true`;
+        let response = await request(endpoint, timeout);
+        const failure = storedImageRequestFailure(response);
+        if (failure) return { reason: failure };
 
         if (/application\/json/i.test(response.headers?.get?.('content-type') || '')) {
             const metadata = response.body;
             // This endpoint reports failure as HTTP 200 with an error envelope,
             // so response.ok says nothing about whether a file came back.
-            if (metadata?.status === 'error') return null;
+            if (metadata?.status === 'error') return { reason: 'ChatGPT returned an error for the stored image.' };
             const downloadUrl = metadata?.download_url || metadata?.downloadUrl || metadata?.url;
-            if (!downloadUrl || !isSafeRemoteImageSource(downloadUrl) || new URL(downloadUrl).protocol !== 'https:') return null;
+            const url = typeof downloadUrl === 'string' && isSafeRemoteImageSource(downloadUrl) ? new URL(downloadUrl) : null;
+            if (url?.protocol !== 'https:' || url.username || url.password) {
+                return { reason: 'ChatGPT did not return a usable HTTPS download URL for the stored image.' };
+            }
+            const source = { sourceUrl: downloadUrl, external: true };
+            const downloadTimeout = attachmentRequestTimeout(doc, options);
 
             // The link points at a signed CDN URL. Sending the bearer token
             // there would hand the reader's ChatGPT credentials to a
             // third-party host, so only a same-origin hop stays authenticated.
-            const sameOrigin = isSameOrigin(doc, downloadUrl);
-            timeout = attachmentRequestTimeout(doc, options);
-            if (!sameOrigin) {
-                const { embedded, blocked } = await readPortableImage(doc, downloadUrl, options.imageBudget, timeout, maxBytes, descriptor.mimeType);
-                return embedded || { sourceUrl: downloadUrl, external: true, blocked };
+            if (!isSameOrigin(doc, downloadUrl)) {
+                const { embedded, blocked, tooLarge } = await readPortableImage(doc, downloadUrl, budget, downloadTimeout, maxBytes, descriptor.mimeType);
+                return embedded || { ...source, blocked, reason: downloadTimeout <= 0 ? timeLimitReason : tooLarge ? sizeReason :
+                    'The cross-origin image bytes could not be read; the original CDN URL was kept.' };
             }
-            response = await fetchWithTimeout(doc, downloadUrl,
-                { credentials: 'include', headers: chatGptAuthHeaders(options.chatGptAuth) },
-                timeout, response => readImageBody(response, maxBytes));
+            if (downloadTimeout <= 0) return { reason: timeLimitReason };
+            response = await request(downloadUrl, downloadTimeout);
+            const downloadFailure = storedImageRequestFailure(response);
+            if (downloadFailure) return { reason: downloadFailure };
         }
-        return encodeDownloadedImage(response, doc, maxBytes, descriptor.mimeType);
+        if (response.body === IMAGE_BODY_TOO_LARGE) return { reason: sizeReason };
+        return encodeDownloadedImage(response, doc, maxBytes, descriptor.mimeType) ||
+            { reason: 'The stored image response contained no usable raster image bytes.' };
+    }
+
+    async function readPayloadImage(doc, descriptor, options) {
+        const budget = options.imageBudget;
+        const diagnostic = observeImage(budget);
+        const image = await fetchPayloadImage(doc, descriptor, options);
+        if (image.dataUrl) {
+            budget.remaining -= image.size;
+            finishImageReport(budget, diagnostic, 'embedded', 'Image bytes retrieved from ChatGPT and embedded.');
+        } else if (image.external) {
+            if (image.blocked) recordImageOutcome(budget, 'cdnReadFailures');
+            finishImageReport(budget, diagnostic, 'sourceLinks', image.reason);
+        } else {
+            recordImageOutcome(budget, 'loadFailures');
+            finishImageReport(budget, diagnostic, 'unavailable', image.reason);
+            return null;
+        }
+        return image;
     }
 
     async function readPortableImage(doc, url, budget, timeout, maxBytes, fallbackType) {
@@ -4427,7 +4466,8 @@
             budget?.unreadableCdnPaths.add(cdnPath);
             return { blocked: true };
         }
-        return { embedded: encodeDownloadedImage(response, doc, maxBytes, fallbackType) };
+        return { embedded: encodeDownloadedImage(response, doc, maxBytes, fallbackType),
+            tooLarge: response?.body === IMAGE_BODY_TOO_LARGE };
     }
 
     function encodeDownloadedImage(response, doc, maxBytes, fallbackType) {
@@ -4972,11 +5012,7 @@
                     continue;
                 }
 
-                const diagnostic = observeImage(imageBudget);
-                let embedded = null;
-                if (attachmentRequestTimeout(doc, imageOptions) > 0 && imageBudget.remaining > 0) {
-                    embedded = await fetchEmbeddedImage(doc, descriptor, { ...imageOptions, maxEmbeddedImageBytes: Math.min(imageBudget.perImage, imageBudget.remaining) });
-                }
+                const image = await readPayloadImage(doc, descriptor, imageOptions);
                 imagesRead++;
                 emitSafely(options, {
                     phase: 'attachments',
@@ -4988,22 +5024,10 @@
                 // Names repeat ("Generated image") and text can mention them;
                 // the file id is what makes an image this one.
                 const needle = descriptor.fileId || name;
-                if (embedded) {
-                    if (embedded.external) {
-                        if (embedded.blocked) recordImageOutcome(imageBudget, 'cdnReadFailures');
-                        finishImageReport(imageBudget, diagnostic, 'sourceLinks',
-                            'The cross-origin image bytes could not be read; the original CDN URL was kept.');
-                        appendMessageEnrichment(message,
-                            `![${escapeMarkdownLinkText(name)}](${escapeMarkdownUrl(embedded.sourceUrl)})`, null, needle);
-                    } else {
-                        imageBudget.remaining -= embedded.size;
-                        finishImageReport(imageBudget, diagnostic, 'embedded', 'Image bytes retrieved from ChatGPT and embedded.');
-                        appendMessageEnrichment(message, `![${escapeMarkdownLinkText(name)}](${embedded.dataUrl})`, null, needle);
-                    }
+                if (image) {
+                    const src = image.external ? escapeMarkdownUrl(image.sourceUrl) : image.dataUrl;
+                    appendMessageEnrichment(message, `![${escapeMarkdownLinkText(name)}](${src})`, null, needle);
                 } else {
-                    finishImageReport(imageBudget, diagnostic, 'unavailable',
-                        'ChatGPT did not provide readable image bytes or a source URL.');
-                    recordImageOutcome(imageBudget, 'loadFailures');
                     appendMessageEnrichment(message, `[Image: ${name}]`, null, needle);
                 }
             }
@@ -5240,31 +5264,15 @@
                         shownOnPage--;
                         continue;
                     }
-                    const diagnostic = observeImage(imageBudget);
-                    let embedded = null;
-                    if (attachmentRequestTimeout(doc, imageOptions) > 0 && imageBudget.remaining > 0) {
-                        embedded = await fetchEmbeddedImage(doc, descriptor, { ...imageOptions, maxEmbeddedImageBytes: Math.min(imageBudget.perImage, imageBudget.remaining) });
-                    }
-                    if (embedded) {
-                        const src = embedded.external ? embedded.sourceUrl : embedded.dataUrl;
-                        if (embedded.external) {
-                            if (embedded.blocked) recordImageOutcome(imageBudget, 'cdnReadFailures');
-                            finishImageReport(imageBudget, diagnostic, 'sourceLinks',
-                                'The cross-origin image bytes could not be read; the original CDN URL was kept.');
-                        }
-                        else {
-                            imageBudget.remaining -= embedded.size;
-                            finishImageReport(imageBudget, diagnostic, 'embedded', 'Image bytes retrieved from ChatGPT and embedded.');
-                        }
-                        const markdown = embedded.external
+                    const image = await readPayloadImage(doc, descriptor, imageOptions);
+                    if (image) {
+                        const src = image.external ? image.sourceUrl : image.dataUrl;
+                        const markdown = image.external
                             ? `![${escapeMarkdownLinkText(name)}](${escapeMarkdownUrl(src)})`
                             : `![${escapeMarkdownLinkText(name)}](${src})`;
                         const html = `<figure class="embedded-image"><img class="exported-media" src="${sanitizeHtml(src)}" alt="${sanitizeHtml(name)}"><figcaption>${sanitizeHtml(name)}</figcaption></figure>`;
                         appendMessageEnrichment(message, format === 'markdown' ? markdown : null, html, name);
                     } else {
-                        finishImageReport(imageBudget, diagnostic, 'unavailable',
-                            'ChatGPT did not provide readable image bytes or a source URL.');
-                        recordImageOutcome(imageBudget, 'loadFailures');
                         const label = `[Image: ${name}]`;
                         const html = `<span class="media-placeholder">${sanitizeHtml(label)}</span>`;
                         appendMessageEnrichment(message, format === 'markdown' ? label : null, html, name);

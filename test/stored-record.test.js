@@ -202,6 +202,7 @@ test('an explicit metadata budget still bounds image downloads', async t => {
     const result = await extract(dom, { metadataMaxDuration: 3000 });
     const content = result.messages[0].content;
     assert.ok((content.match(/\[Image: photo-\d\.png\]/g) || []).length >= 3, content.replace(/base64,[^)]+/g, 'base64,…'));
+    assert.ok(result.imageReport.entries.some(entry => /time limit for stored image downloads/.test(entry.reason)));
 });
 
 test('earlier versions sit beside the turn they replaced when a turn renders nothing', async t => {

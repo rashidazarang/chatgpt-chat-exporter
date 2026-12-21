@@ -120,6 +120,8 @@ for (const kind of ['stalled', 'oversized']) {
         const result = await extract(dom, { metadataFetchTimeout: 25, maxEmbeddedImageBytes: 12 });
         assert.match(result.messages[0].content, /\[Image: upload.png\]/);
         assert.doesNotMatch(result.messages[0].content, /data:image/);
+        assert.match(result.imageReport.entries[0].reason,
+            kind === 'stalled' ? /timed out or failed/ : /per-image byte limit/);
         if (kind === 'stalled') assert.equal(signal.aborted, true);
         else { assert.equal(cancelled, true); assert.equal(reads, 2); }
     });
