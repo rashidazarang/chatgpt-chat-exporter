@@ -127,6 +127,38 @@ for (const kind of ['stalled', 'oversized']) {
     });
 }
 
+test('stored images keep their download links after the image byte budget runs out', async t => {
+    const dom = page();
+    t.after(() => dom.window.close());
+    const record = withImage();
+    record.mapping.u.message.metadata.attachments.push(
+        { id: 'file-linked', name: 'linked.png', mime_type: 'image/png' },
+        { id: 'file-missing', name: 'missing.png', mime_type: 'image/png' }
+    );
+    const url = 'https://cdn.example/linked.png';
+    const requests = [];
+    dom.window.fetch = backend(record, input => {
+        requests.push(input);
+        if (input.includes('/files/download/file-image?')) {
+            return new Response(new Uint8Array([137, 80, 78, 71]), { headers: { 'content-type': 'image/png' } });
+        }
+        if (input.includes('/files/download/file-linked?')) return json({ download_url: url });
+        return null;
+    });
+
+    const result = await extract(dom, { maxTotalEmbeddedImageBytes: 4 });
+    const content = result.messages[0].content;
+    assert.match(content, /!\[upload.png\]\(data:image\/png/);
+    assert.ok(content.includes(`![linked.png](${url})`));
+    assert.match(content, /\[Image: missing.png\]/);
+    assert.ok(!requests.includes(url), 'the link is retained without requesting bytes over the limit');
+    assert.equal(result.imageReport.embedded, 1);
+    assert.equal(result.imageReport.sourceLinks, 1);
+    assert.equal(result.imageReport.unavailable, 1);
+    assert.match(result.imageReport.entries[1].reason, /image byte budget/);
+    assert.match(result.imageReport.entries[2].reason, /HTTP 404/);
+});
+
 test('signed image downloads omit credentials/referrers, and authenticated requests refuse redirects', async t => {
     const dom = page(); t.after(() => dom.window.close());
     const calls = [];

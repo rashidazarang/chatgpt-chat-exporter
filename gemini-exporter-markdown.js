@@ -4403,7 +4403,8 @@
             const sizeReason = budget.remaining < budget.perImage
                 ? 'The image exceeded the remaining space in the export’s image byte budget.'
                 : 'The image exceeded the per-image byte limit.';
-            if (maxBytes <= 0) return { reason: sizeReason };
+            // The metadata response can supply an image link even with no room
+            // left for bytes. Cancel any direct image body that exceeds the limit.
             const request = (url, requestTimeout) => fetchWithTimeout(doc, url, {
                 headers: chatGptAuthHeaders(options.chatGptAuth)
             }, requestTimeout, response => readImageBody(response, maxBytes));
@@ -4412,6 +4413,7 @@
             const failure = storedImageRequestFailure(response);
             if (failure) return { reason: failure };
 
+            let source;
             if (/application\/json/i.test(response.headers?.get?.('content-type') || '')) {
                 const metadata = response.body;
                 // This endpoint reports failure as HTTP 200 with an error envelope,
@@ -4422,23 +4424,24 @@
                 if (url?.protocol !== 'https:' || url.username || url.password) {
                     return { reason: 'ChatGPT did not return a usable HTTPS download URL for the stored image.' };
                 }
-                const source = { sourceUrl: downloadUrl, external: true };
+                source = { sourceUrl: downloadUrl, external: true };
+                if (maxBytes <= 0) return { ...source, reason: sizeReason };
                 const downloadTimeout = attachmentRequestTimeout(doc, options);
+                if (downloadTimeout <= 0) return { ...source, reason: timeLimitReason };
 
                 // The link points at a signed CDN URL. Sending the bearer token
                 // there would hand the reader's ChatGPT credentials to a
                 // third-party host, so only a same-origin hop stays authenticated.
                 if (!isSameOrigin(doc, downloadUrl)) {
                     const { embedded, blocked, tooLarge } = await readPortableImage(doc, downloadUrl, budget, downloadTimeout, maxBytes, descriptor.mimeType);
-                    return embedded || { ...source, blocked, reason: downloadTimeout <= 0 ? timeLimitReason : tooLarge ? sizeReason :
+                    return embedded || { ...source, blocked, reason: tooLarge ? sizeReason :
                         'The cross-origin image bytes could not be read; the original CDN URL was kept.' };
                 }
-                if (downloadTimeout <= 0) return { reason: timeLimitReason };
                 response = await request(downloadUrl, downloadTimeout);
                 const downloadFailure = storedImageRequestFailure(response);
                 if (downloadFailure) return { reason: downloadFailure };
             }
-            if (response.body === IMAGE_BODY_TOO_LARGE) return { reason: sizeReason };
+            if (response.body === IMAGE_BODY_TOO_LARGE) return { ...source, reason: sizeReason };
             return encodeDownloadedImage(response, doc, maxBytes, descriptor.mimeType) ||
                 { reason: 'The stored image response contained no usable raster image bytes.' };
         }
