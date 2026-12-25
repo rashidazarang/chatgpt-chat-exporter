@@ -3818,7 +3818,7 @@ test('full extraction sweeps a column-reverse scroller from its newest message u
 // history in batches, only while the view is held at the top, with pauses
 // between batches. History is prepended above, so nothing below moves.
 function installLazyHistory(window, totalMessages, {
-    batch, gaps, withWidgets = false, holdOlderEdge = false, earlyShellIndex, stallBeforeOlderEdge = false
+    batch, gaps, widgetIndices = [], holdOlderEdge = false, earlyShellIndex, stallBeforeOlderEdge = false
 }) {
     const { document } = window;
     const scroller = document.createElement('div');
@@ -3843,7 +3843,7 @@ function installLazyHistory(window, totalMessages, {
             const message = document.createElement('div');
             message.setAttribute('data-message-author-role', i % 2 === 0 ? 'user' : 'assistant');
             message.setAttribute('data-message-id', `msg-${i}`);
-            message.innerHTML = withWidgets && i % 2
+            message.innerHTML = widgetIndices.includes(i)
                 ? `<div data-d-component="card"><img alt="Marley album ${i}" src="https://images.example/marley-${i}.png"></div>`
                 : `<p>Message number ${i} with enough body text to pass the export filters.</p>`;
             message.getBoundingClientRect = () => ({ top: topOf(i), bottom: topOf(i) + MESSAGE_HEIGHT, height: MESSAGE_HEIGHT, left: 0, right: 100, width: 100 });
@@ -3906,7 +3906,8 @@ test('a placeholder for the oldest widget does not prevent retrying older histor
     }
     dom.window.fetch = chatGptBackendStub({ payload }).fetch;
     const { scroller, loads } = installLazyHistory(dom.window, ids.length, {
-        batch: 6, gaps: [80], withWidgets: true, holdOlderEdge: true, earlyShellIndex: 1, stallBeforeOlderEdge: true
+        batch: 6, gaps: [80], widgetIndices: [1, 3, 5, 7, 9, 11, 13],
+        holdOlderEdge: true, earlyShellIndex: 1, stallBeforeOlderEdge: true
     });
     let done;
     const result = await engine.extractConversationFull({
@@ -3920,6 +3921,55 @@ test('a placeholder for the oldest widget does not prevent retrying older histor
     assert.deepEqual(loads, [8, 2]);
     for (const index of [1, 3, 5, 7, 9, 11, 13]) {
         assert.ok(result.messages[index].content.includes(`![Marley album ${index}](https://images.example/marley-${index}.png)`));
+    }
+    assert.equal(scroller.scrollTop, 0);
+});
+
+test('older history is retried when the first scan reaches the loaded edge with no widget snapshots', async t => {
+    const dom = new JSDOM('<!doctype html><title>Marley archive</title><body></body>', {
+        url: 'https://chatgpt.com/c/marley-archive', pretendToBeVisual: true
+    });
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const ids = Array.from({ length: 14 }, (_, index) => `msg-${index}`);
+    const widgetIndices = [1, 3, 5];
+    const payload = payloadWithMessages(ids);
+    for (const index of widgetIndices) {
+        payload.mapping[`node-msg-${index}`].message.metadata = { model_dil_v2: { fallbackMarkdown: 'Stored Marley album notes' } };
+    }
+    dom.window.fetch = chatGptBackendStub({ payload }).fetch;
+    const { scroller, loads } = installLazyHistory(dom.window, ids.length, {
+        batch: 8, gaps: [160], widgetIndices, holdOlderEdge: true
+    });
+
+    // The first pass finds newer plain assistant replies and stops at the
+    // current edge before a slow batch arrives. The retry must hold that edge.
+    const realNow = dom.window.performance.now.bind(dom.window.performance);
+    let advance = 0;
+    let historyVisits = 0;
+    let widgetsAtFirstHistory;
+    let done;
+    dom.window.performance.now = () => realNow() + advance;
+    const result = await engine.extractConversationFull({
+        document, scrollDelay: 30, renderQuiet: 0, historyWait: 220, awaitStreaming: false,
+        onProgress: event => {
+            if (event.phase === 'done') done = event;
+            if (event.phase === 'history' && ++historyVisits === 1) {
+                widgetsAtFirstHistory = event.messages;
+                // Simulate most of the first history wait elapsing while the
+                // provider still has only the tail of the transcript mounted.
+                dom.window.setTimeout(() => { advance += 220; }, 5);
+            }
+        }
+    });
+    assert.equal(widgetsAtFirstHistory, 0);
+    assert.equal(done.firstScanReachedOlderEdge, true);
+    assert.equal(done.olderHistoryRetry, true);
+    assert.ok(done.olderHistoryLoads > 0);
+    assert.deepEqual(loads, [6]);
+    assert.equal(result.complete, true);
+    for (const index of widgetIndices) {
+        assert.match(result.messages[index].content, new RegExp(`!\\[Marley album ${index}\\]`));
     }
     assert.equal(scroller.scrollTop, 0);
 });

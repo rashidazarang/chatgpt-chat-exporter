@@ -5812,10 +5812,14 @@
             [...options.recoveryInterfaceIds].some(id => !state.renderedInterfaces.has(id));
         const missingWidgetPrefix = () => {
             const missing = [];
-            if (!state.renderedInterfaces?.size) return missing;
-            for (const id of options.assistantIds) {
+            if (!state.renderedInterfaces) return missing;
+            // Before the first snapshot, a matched newer assistant turn can
+            // show that the missing widgets are in history we have yet to see.
+            const hasSnapshots = state.renderedInterfaces.size > 0;
+            if (!hasSnapshots && !Number.isFinite(oldestObservedAssistant)) return missing;
+            for (const [id, index] of assistantOrder) {
                 if (!options.recoveryInterfaceIds.has(id)) continue;
-                if (state.renderedInterfaces.has(id)) break;
+                if (state.renderedInterfaces.has(id) || (!hasSnapshots && index >= oldestObservedAssistant)) break;
                 missing.push(id);
             }
             return missing;
