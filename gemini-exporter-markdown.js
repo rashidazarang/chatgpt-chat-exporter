@@ -32,6 +32,8 @@
         // Wall-clock budget for a full sweep. Step counts alone can't bound it —
         // a provider that keeps changing height would hold the page for minutes.
         const DEFAULT_MAX_DURATION = 120000;
+        const WIDGET_RECOVERY_GRACE = 15000;
+        const MAX_WIDGET_RECOVERY_GRACE = 60000;
 
         // Scroll steps a sweep may take. The wall clock is the real bound; this
         // only stops a loop that costs no time. A 166-message conversation in a
@@ -43,10 +45,15 @@
         // ChatGPT loads history in batches that arrived 1-6 s apart on a real
         // conversation (verified live 2026-09-27).
         const HISTORY_WAIT = 8000;
+        const SCROLL_CONTAINER_WAIT = 1200;
 
         // Wall-clock cap on reading the page's own image files after a sweep.
         // They are local, so this only guards against a read that never returns.
         const PAGE_MEDIA_MAX_DURATION = 60000;
+        const IMAGE_SOURCE_WAIT = 250;
+        const IMAGE_SOURCE_RETRY_WAIT = 500;
+        const IMAGE_SOURCE_RETRY_STOPS = 24;
+        const IMAGE_SOURCE_RETRY_DURATION = 8000;
 
         // How long to watch the newest answer before deciding it has stopped
         // growing. Short enough not to be felt on an idle conversation.
@@ -114,6 +121,9 @@
         const ATTACHMENT_MAX_DURATION = 180000;
         const MAX_EMBEDDED_IMAGE_BYTES = 20 * 1024 * 1024;
         const MAX_TOTAL_EMBEDDED_IMAGE_BYTES = 50 * 1024 * 1024;
+        const IMAGE_BODY_TOO_LARGE = Symbol('image body exceeds byte limit');
+        const DEFAULT_IMAGE_RASTERIZATION_ATTEMPTS = 3;
+        const DEFAULT_IMAGE_RASTERIZATION_RETRY_DELAY_MS = 100;
 
         // ChatGPT's private API is reached through the page's own session. The
         // bearer token the app uses lives behind the session endpoint; the accounts
@@ -535,12 +545,14 @@
         }
 
         function restoreReplacements(value, replacements) {
-            return replacements.reduce((result, replacement) => result.replaceAll(replacement.marker, replacement.value), value);
+            return replacements.reduce((result, replacement) => result.replaceAll(replacement.marker, () => replacement.value), value);
         }
 
         function splitMarkdownFencedBlocks(value) {
             const source = String(value ?? '');
-            const pattern = /(?:^|\n)(`{3,})[^\n]*\n[\s\S]*?\n\1(?=\n|$)/g;
+            // Cards and choices can put fences inside list items. Protect their
+            // indentation too, so cleanup never edits the code they contain.
+            const pattern = /(?:^|\n)[ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+)*(`{3,})[^\n]*\n[\s\S]*?\n[ \t]*\1(?=\n|$)/g;
             const segments = [];
             let cursor = 0;
             let match;
@@ -850,8 +862,48 @@
             return {
                 remaining: limit(options.maxTotalEmbeddedImageBytes, MAX_TOTAL_EMBEDDED_IMAGE_BYTES),
                 perImage: limit(options.maxEmbeddedImageBytes, MAX_EMBEDDED_IMAGE_BYTES),
-                maxPixels: limit(options.maxCanvasPixels, 16 * 1024 * 1024)
+                maxPixels: limit(options.maxCanvasPixels, 16 * 1024 * 1024),
+                unreadableCdnPaths: new Set(),
+                rasterizationAttempts: Math.min(10, Math.max(1,
+                    Math.floor(limit(options.imageRasterizationAttempts, DEFAULT_IMAGE_RASTERIZATION_ATTEMPTS)))),
+                rasterizationRetryDelayMs: Math.min(2000, Math.max(0,
+                    Math.floor(limit(options.imageRasterizationRetryDelayMs, DEFAULT_IMAGE_RASTERIZATION_RETRY_DELAY_MS)))),
+                imageReport: { observed: 0, embedded: 0, sourceLinks: 0, loadFailures: 0, captureFailures: 0,
+                    unavailable: 0, notExported: 0, cdnReadFailures: 0, lateSources: 0, imageRevisitStops: 0,
+                    imageSourcesRecoveredOnRevisit: 0, entries: [], fixtureSamples: [] }
             };
+        }
+
+        function observeImage(budget) {
+            const report = budget?.imageReport;
+            if (!report) return null;
+            const entry = { index: ++report.observed, outcome: 'pending', reason: '' };
+            report.entries.push(entry);
+            return entry;
+        }
+
+        function recordImageOutcome(budget, outcome) {
+            const report = budget?.imageReport;
+            if (report && Object.prototype.hasOwnProperty.call(report, outcome)) report[outcome]++;
+        }
+
+        function finishImageReport(budget, entry, outcome, reason, element) {
+            if (!entry || entry.outcome !== 'pending') return;
+            recordImageOutcome(budget, outcome);
+            entry.outcome = outcome;
+            entry.reason = reason;
+            const samples = budget.imageReport.fixtureSamples;
+            if (element && outcome !== 'embedded' && outcome !== 'notExported' && samples.length < 4 &&
+                !samples.some(sample => sample.reason === reason)) {
+                const scope = element.closest(INTERFACE_ROOT_SELECTOR) || element.closest('picture') || element;
+                samples.push({ index: entry.index, reason, markup: widgetReproMarkup(scope, `image-${entry.index}`, true) });
+            }
+        }
+
+        function copyImageReport(budget) {
+            const report = budget?.imageReport;
+            if (!report) return undefined;
+            return { ...report, entries: [...report.entries], fixtureSamples: [...report.fixtureSamples] };
         }
 
         function isSafeEmbeddedImageSource(source, maxBytes = MAX_EMBEDDED_IMAGE_BYTES) {
@@ -868,7 +920,17 @@
             }
         }
 
-        function canvasDataUrl(element, budget) {
+        function inlineImageCdnPath(source) {
+            try {
+                const url = new URL(source);
+                return url.origin === 'https://images.openai.com' && !url.username && !url.password
+                    ? /^\/static-rsc(?:-\d+)?\//.exec(url.pathname)?.[0] : undefined;
+            } catch (error) {
+                return undefined;
+            }
+        }
+
+        function canvasDataUrl(element, budget, status = null) {
             try {
                 const CanvasRenderingContext2D = element.ownerDocument?.defaultView?.CanvasRenderingContext2D;
                 if (typeof CanvasRenderingContext2D !== 'function') return '';
@@ -894,16 +956,20 @@
             } catch (error) {
                 // Cross-origin images can taint a canvas. Their original HTTPS URL
                 // is still a useful fallback, while blob URLs are not portable.
+                if (status) status.tainted = error?.name === 'SecurityError';
                 return '';
             }
         }
 
         function directMediaSource(element) {
-            return String(
-                element.currentSrc ||
-                element.getAttribute?.('src') ||
-                element.getAttribute?.('data-src') || ''
-            ).trim();
+            const source = [element.currentSrc, element.getAttribute?.('src'), element.getAttribute?.('data-src')]
+                .map(value => value?.trim()).find(Boolean);
+            if (!source || /^[a-z][a-z\d+.-]*:/i.test(source)) return source || '';
+            try {
+                return new URL(source, element.ownerDocument.baseURI).href;
+            } catch (error) {
+                return '';
+            }
         }
 
         // The page's own copy of an image: for ChatGPT, the stored file itself.
@@ -916,88 +982,220 @@
             }
         }
 
-        // Stands in for media a page capture shows twice, such as a gallery's
-        // selected image and its thumbnail.
-        const DUPLICATE_MEDIA = Object.freeze({});
+        const WIDGET_SVG_PREFIX = /^data:image\/svg\+xml(?:;charset=utf-8)?,/i;
+        const MAX_WIDGET_SVG_LENGTH = 256_000;
 
-        function mediaSource(element, budget) {
+        function deferImage(budget, item) {
+            const token = `${MARKER_PREFIX}MEDIA_${budget.deferred.size}__`;
+            budget.deferred.set(token, item);
+            return token;
+        }
+
+        function mediaSource(element, budget, imageTurn) {
+            const diagnostic = observeImage(budget);
             const direct = directMediaSource(element);
+            const maxBytes = Math.min(budget.perImage, budget.remaining);
+            const imageNotReady = matches(element, 'img') && (!element.complete || !element.naturalWidth);
             // Re-drawing a blob image through a canvas as PNG made a 1.7 MB
             // generated image 2.3 MB, and 20 of them spent the whole image budget
             // before the uploads (verified live 2026-09-27). An export that can
             // wait reads the original bytes after the sweep instead; the blob
             // outlives the image being scrolled away.
             if (budget.deferred && isPageBlob(direct, element)) {
-                const token = `${MARKER_PREFIX}MEDIA_${budget.deferred.size}__`;
-                budget.deferred.set(token, { url: direct, element });
-                return token;
+                return deferImage(budget, { url: direct, element, diagnostic });
             }
-            const maxBytes = Math.min(budget.perImage, budget.remaining);
             let embedded = isSafeEmbeddedImageSource(direct, maxBytes) ? direct : '';
-            if (!embedded && maxBytes > 0) embedded = canvasDataUrl(element, budget);
+            if (!embedded && maxBytes > 0 && !imageNotReady) embedded = canvasDataUrl(element, budget);
             if (embedded) {
                 budget.remaining -= embeddedImageSize(embedded);
+                finishImageReport(budget, diagnostic, 'embedded', 'Image bytes embedded.');
                 return embedded;
             }
-            const resolved = String(element.src || direct).trim();
-            return isSafeRemoteImageSource(resolved) ? resolved : '';
+            const pendingSvg = matches(element, 'img') &&
+                direct.length <= MAX_WIDGET_SVG_LENGTH && WIDGET_SVG_PREFIX.test(direct);
+            if (budget.deferred && maxBytes > 0 && (pendingSvg || isSafeRemoteImageSource(direct))) {
+                return deferImage(budget, { url: direct, element, pendingSvg, diagnostic });
+            }
+            if (budget.deferred && imageNotReady && !direct) {
+                const item = { url: '', element, diagnostic, ...imageTurn };
+                if (item.scroller) {
+                    item.position = imageScrollPosition(element, item.scroller);
+                    item.slot = imageSlot(element, item.root);
+                }
+                budget.pendingImageSources.add(item);
+                return deferImage(budget, item);
+            }
+            const captureFailed = maxBytes > 0 && !imageNotReady;
+            if (isSafeRemoteImageSource(direct)) {
+                finishImageReport(budget, diagnostic, 'sourceLinks', imageNotReady
+                    ? 'Image was still loading; its source URL was retained.'
+                    : captureFailed ? 'Canvas could not provide readable pixels; its source URL was retained.'
+                        : 'Image bytes were not embedded; its source URL was retained.', element);
+                if (imageNotReady) recordImageOutcome(budget, 'loadFailures');
+                else if (captureFailed) recordImageOutcome(budget, 'captureFailures');
+                return direct;
+            }
+            const reason = !direct && imageNotReady ? 'The image element had no selected source.' :
+                imageNotReady ? 'The image did not decode and its source could not be exported.' :
+                    'No portable image bytes or safe source URL were available.';
+            finishImageReport(budget, diagnostic, 'unavailable', reason, element);
+            if (imageNotReady) recordImageOutcome(budget, 'loadFailures');
+            else if (captureFailed) recordImageOutcome(budget, 'captureFailures');
+            return '';
         }
 
-        function annotateMediaSources(original, clone, budget) {
+        function annotateMediaSources(original, clone) {
             // Keep exporter annotations outside page-controlled attributes.
             const sources = new WeakMap();
             const originalMedia = queryAll(original, 'img, canvas');
             const clonedMedia = queryAll(clone, 'img, canvas');
-            // ChatGPT's image gallery shows the selected image large and again as
-            // a thumbnail, from the same blob (verified live 2026-09-27).
-            const blobs = new Set();
             originalMedia.forEach((element, index) => {
                 const cloneElement = clonedMedia[index];
-                if (!cloneElement) return;
-                const direct = directMediaSource(element);
-                if (/^blob:/i.test(direct)) {
-                    if (blobs.has(direct)) {
-                        sources.set(cloneElement, DUPLICATE_MEDIA);
-                        return;
-                    }
-                    blobs.add(direct);
-                }
-                sources.set(cloneElement, mediaSource(element, budget));
+                if (cloneElement) sources.set(cloneElement, element);
             });
             return sources;
         }
 
-        function processMedia(clone, format, replacements, mediaSources) {
+        function decodeSvgText(text) {
+            const entities = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+            return text.replace(/&(amp|lt|gt|quot|apos|#\d+|#x[\da-fA-F]+);/g, (entity, name) => {
+                if (name[0] !== '#') return entities[name];
+                const value = name[1] === 'x' ? parseInt(name.slice(2), 16) : Number(name.slice(1));
+                return value > 0 && value <= 0x10ffff && !(value >= 0xd800 && value <= 0xdfff)
+                    ? String.fromCodePoint(value) : entity;
+            });
+        }
+
+        function svgTextLabels(source) {
+            // Read text from the bounded SVG string. DOMParser is a Trusted Types
+            // sink in Chromium, even when called with the SVG MIME type.
+            const tokens = /<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[([\s\S]*?)\]\]>|<(\/?)([A-Za-z_][\w.:-]*)((?:[^<>"']|"[^"]*"|'[^']*')*)>|([^<]+)/gy;
+            const stack = [];
+            const labels = new Set();
+            let captured = [];
+            let labelDepth = 0;
+            let hasRoot = false;
+            let cursor = 0;
+            for (const token of source.matchAll(tokens)) {
+                cursor += token[0].length;
+                const [, cdata, closing, tag, attributes, text] = token;
+                if (!tag) {
+                    if (labelDepth && cdata !== undefined) captured.push(cdata);
+                    if (labelDepth && text) captured.push(decodeSvgText(text));
+                    if (!stack.length && (cdata !== undefined || text?.trim())) return '';
+                    continue;
+                }
+                if (closing) {
+                    if (attributes.trim() || stack.pop() !== tag) return '';
+                    if (labelDepth === stack.length + 1) {
+                        const label = normalizeWhitespace(captured.join(''));
+                        if (label) labels.add(label);
+                        labelDepth = 0;
+                        captured = [];
+                    }
+                    continue;
+                }
+                const name = tag.split(':').at(-1);
+                if (!stack.length) {
+                    if (hasRoot || name !== 'svg') return '';
+                    hasRoot = true;
+                }
+                if (attributes.endsWith('/')) continue;
+                stack.push(tag);
+                if (!labelDepth && /^(?:title|desc|text)$/.test(name)) labelDepth = stack.length;
+            }
+            return cursor === source.length && !stack.length ? [...labels].join(' · ').slice(0, 2000) : '';
+        }
+
+        function svgImageLabel(element) {
+            if (!matches(element, 'img[data-d-component="svg"]')) return '';
+            const source = element.getAttribute('src') || '';
+            const prefix = WIDGET_SVG_PREFIX.exec(source);
+            if (!prefix || source.length > MAX_WIDGET_SVG_LENGTH) return '';
+            try {
+                return svgTextLabels(decodeURIComponent(source.slice(prefix[0].length)).replace(/^\uFEFF/, ''));
+            } catch (error) {
+                return '';
+            }
+        }
+
+        function widgetGraphicContext(element) {
+            // Walk out through transparent boxes, but never borrow a neighboring
+            // card's title from a grid or carousel.
+            for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+                if (matches(parent, INTERFACE_ROOT_SELECTOR + ', [data-d-component="grid-item"], [data-d-component="carousel-item"]')) {
+                    const labels = Array.from(parent.children).filter(child => matches(child,
+                        'h1, h2, h3, h4, h5, h6, [data-d-component="caption"]'));
+                    const label = labels.filter(child => child.compareDocumentPosition(element) & 4).at(-1) || labels[0];
+                    if (label && normalizeWhitespace(label.textContent)) return normalizeWhitespace(label.textContent);
+                    if (matches(parent, '[data-d-component="card"], [data-d-component="grid-item"], [data-d-component="carousel-item"]')) break;
+                }
+            }
+            return '';
+        }
+
+        function processMedia(clone, format, replacements, mediaSources, budget, debugNodes, pageImages, imageTurn) {
+            // A gallery can show the selected image and its thumbnail from one
+            // blob. Deduplicate after removing controls and hidden slides.
+            const blobs = new Set();
             queryAll(clone, 'img, canvas, video, audio').forEach(element => {
-                if (mediaSources.get(element) === DUPLICATE_MEDIA) {
+                const original = mediaSources.get(element);
+                const tag = element.tagName.toLowerCase();
+                const graphicText = svgImageLabel(element);
+                const graphic = matches(element, 'img[data-d-component="svg"]');
+                const contextLabel = graphic ? widgetGraphicContext(element) : '';
+                const alt = normalizeWhitespace(element.getAttribute('alt') || element.getAttribute('aria-label') || element.getAttribute('title') || graphicText || contextLabel);
+                const link = element.closest('a[href]');
+                if (tag === 'img' && element.getAttribute('alt') === '' && !alt && link &&
+                    !isUnsafeHref(link.href) && normalizeWhitespace(link.textContent)) {
                     element.remove();
                     return;
                 }
-                const tag = element.tagName.toLowerCase();
-                const alt = normalizeWhitespace(element.getAttribute('alt') || element.getAttribute('aria-label') || element.getAttribute('title') || '');
-                const label = tag === 'img' && alt ? `[Image: ${alt}]` :
+                const direct = original && directMediaSource(original);
+                if (/^blob:/i.test(direct)) {
+                    if (blobs.has(direct)) {
+                        element.remove();
+                        return;
+                    }
+                    blobs.add(direct);
+                }
+                const label = tag === 'img' && alt ? `[Image: ${format === 'markdown' ? escapeMarkdownLinkText(sanitizeHtml(alt)) : alt}]` :
                     tag === 'img' ? '[Image]' :
                     tag === 'canvas' ? '[Canvas or chart]' :
                     tag === 'video' ? '[Video]' :
                     tag === 'audio' ? '[Audio]' :
                     '[Media]';
 
-                const source = (tag === 'img' || tag === 'canvas') ? (mediaSources.get(element) || '') : '';
+                const source = original ? mediaSource(original, budget, imageTurn) : '';
                 const imageAlt = alt || (tag === 'canvas' ? 'Canvas or chart' : 'Image');
 
-                const replacement = format === 'markdown' ?
+                let replacement = format === 'markdown' ?
                     (source ? `![${escapeMarkdownLinkText(imageAlt)}](${escapeMarkdownUrl(source)})` : label) :
                     addReplacement(replacements, source ?
                         `<img class="exported-media" src="${sanitizeHtml(source)}" alt="${sanitizeHtml(imageAlt)}">` :
                         `<span class="media-placeholder">${sanitizeHtml(label)}</span>`);
-                element.replaceWith(createTextNode(element, replacement));
+                if (source && format === 'markdown') pageImages?.add(replacement);
+                // Text within a graphic should remain available when images are
+                // disabled or a Markdown reader cannot render the image format.
+                if (graphic && graphicText && !element.closest('a, pre, code, figure')) {
+                    const description = format === 'markdown' ? addReplacement(replacements,
+                        graphicText.replace(/[!-\/:-@\[-`{-~]/g, '\\$&')) : sanitizeHtml(graphicText);
+                    replacement = format === 'markdown' ? `${replacement}\n\nGraphic text: ${description}\n\n` :
+                        replacement + addReplacement(replacements, `<p>Graphic text: ${description}</p>`);
+                }
+                replaceOutputNode(element, createTextNode(element, replacement), debugNodes);
             });
+        }
+
+        function replaceOutputNode(original, replacement, debugNodes) {
+            if (debugNodes?.has(original)) debugNodes.set(replacement, debugNodes.get(original));
+            original.replaceWith(replacement);
         }
 
         // Markdown this pass generated for media sitting inside a link. Media is
         // processed first, so by the time a link is serialized its text already
         // contains `![alt](src)` or a `[Image: name]` placeholder.
-        const GENERATED_IMAGE_MARKDOWN = /!\[[^\]]*\]\([^)]*\)/g;
+        const GENERATED_IMAGE_MARKDOWN = /!\[(?:\\.|[^\]\\])*\]\([^)]*\)/g;
         const GENERATED_MEDIA_PLACEHOLDER = /\[(?:Image|Canvas or chart|Video|Audio|Media)(?::[^\]]*)?\]/g;
 
         // ChatGPT's inline citations are a favicon plus a label inside one link.
@@ -1012,14 +1210,15 @@
                 raw.replace(GENERATED_IMAGE_MARKDOWN, ' ').replace(GENERATED_MEDIA_PLACEHOLDER, ' ')
             );
 
-            if (label) return `[${escapeMarkdownLinkText(label)}](${escapeMarkdownUrl(href)})`;
+            if (label) return `[${escapeMarkdownLinkText(label)}](${escapeMarkdownUrl(href)})` +
+                (images.length ? ` ${images.join(' ')}` : '');
             // Nothing but an image: nest it properly rather than escaping our own
             // syntax, so the picture survives and the link still works.
-            if (images.length > 0) return `[${images[0]}](${escapeMarkdownUrl(href)})`;
+            if (images.length > 0) return images.map(image => `[${image}](${escapeMarkdownUrl(href)})`).join(' ');
             return `[${escapeMarkdownLinkText(href)}](${escapeMarkdownUrl(href)})`;
         }
 
-        function processLinks(clone, format, replacements) {
+        function processLinks(clone, format, replacements, debugNodes) {
             queryAll(clone, 'a[href]').forEach(link => {
                 if (link.closest('pre, code, code-block')) return;
 
@@ -1032,7 +1231,7 @@
                     ? markdownLink(link, href)
                     : addReplacement(replacements, `<a href="${sanitizeHtml(href)}">${sanitizeHtml(normalizeWhitespace(link.textContent) || href)}</a>`);
 
-                link.replaceWith(createTextNode(link, replacement));
+                replaceOutputNode(link, createTextNode(link, replacement), debugNodes);
             });
         }
 
@@ -1084,12 +1283,12 @@
             }).join('')}</table>`;
         }
 
-        function processTables(clone, format, replacements) {
+        function processTables(clone, format, replacements, debugNodes) {
             topLevelElements(queryAll(clone, 'table')).forEach(table => {
                 const replacement = format === 'markdown'
                     ? `\n\n${tableToMarkdown(table)}\n\n`
                     : addReplacement(replacements, tableToHtml(table));
-                table.replaceWith(createTextNode(table, replacement));
+                replaceOutputNode(table, createTextNode(table, replacement), debugNodes);
             });
         }
 
@@ -1140,7 +1339,7 @@
             return isUnsafeHref(href) ? '' : href;
         }
 
-        function processCards(clone, format, replacements) {
+        function processCards(clone, format, replacements, debugNodes) {
             const cards = topLevelElements(Array.from(clone.querySelectorAll('*')).filter(element => {
                 const kind = cardSignal(element);
                 if (!kind) return false;
@@ -1166,7 +1365,7 @@
                     addReplacement(replacements, href ?
                         `<a class="card-placeholder" href="${sanitizeHtml(href)}">${sanitizeHtml(text)}</a>` :
                         `<span class="card-placeholder">${sanitizeHtml(text)}</span>`);
-                card.replaceWith(createTextNode(card, replacement));
+                replaceOutputNode(card, createTextNode(card, replacement), debugNodes);
             });
         }
 
@@ -1178,6 +1377,13 @@
         }
 
         function serializeMarkdownNode(node, context = {}) {
+            const output = serializeMarkdownNodeContent(node, context);
+            const widget = context.debugNodes?.get(node);
+            if (widget) widget.content = output;
+            return output;
+        }
+
+        function serializeMarkdownNodeContent(node, context) {
             if (node.nodeType === 3) {
                 const value = node.nodeValue || '';
                 // Text nodes generated by earlier processing stages (code fences,
@@ -1194,6 +1400,16 @@
             const tag = node.tagName.toLowerCase();
             if (['script', 'style', 'button', 'svg'].includes(tag)) return '';
             if (tag === 'br') return '\n';
+            if (matches(node, '[data-d-component="divider"]')) return '\n\n---\n\n';
+            if (matches(node, '[data-d-component="grid-item"], [data-d-component="carousel-item"]')) {
+                const content = serializeMarkdownChildren(node, context).trim();
+                // A card is one unit even when it contains several paragraphs.
+                return content ? `\n\n- ${content.replace(/\n/g, '\n  ')}\n\n` : '';
+            }
+            if (matches(node, ':is([data-d-component="caption"], [data-d-component="label"], [data-d-component="card"], [data-d-component="box"]):not([data-d-inline])')) {
+                const content = serializeMarkdownChildren(node, context).trim();
+                return content ? `\n\n${content}\n\n` : '';
+            }
 
             // User prompts render inside white-space: pre-wrap containers where
             // every line break and indent is author input; extract them verbatim
@@ -1237,7 +1453,9 @@
                 // Nested structures are indented once per level here; the marker
                 // width keeps continuation lines aligned for ordered lists too.
                 const continuation = ' '.repeat(marker.length);
-                return content ? `${marker}${content.replace(/\n+/g, `\n${continuation}`)}\n` : '';
+                const indented = splitMarkdownFencedBlocks(content).map(segment =>
+                    segment.value.replace(segment.type === 'code' ? /\n/g : /\n+/g, `\n${continuation}`)).join('');
+                return content ? `${marker}${indented}\n` : '';
             }
 
             if (['strong', 'b'].includes(tag)) {
@@ -1273,11 +1491,18 @@
             return content;
         }
 
-        function serializeHtmlChildren(element, replacements) {
-            return Array.from(element.childNodes).map(node => serializeHtmlNode(node, replacements)).join('');
+        function serializeHtmlChildren(element, replacements, debugNodes) {
+            return Array.from(element.childNodes).map(node => serializeHtmlNode(node, replacements, debugNodes)).join('');
         }
 
-        function serializeHtmlNode(node, replacements) {
+        function serializeHtmlNode(node, replacements, debugNodes) {
+            const output = serializeHtmlNodeContent(node, replacements, debugNodes);
+            const widget = debugNodes?.get(node);
+            if (widget) widget.content = output;
+            return output;
+        }
+
+        function serializeHtmlNodeContent(node, replacements, debugNodes) {
             if (node.nodeType === 3) {
                 return sanitizeHtml(node.nodeValue || '');
             }
@@ -1288,7 +1513,29 @@
             if (['script', 'style', 'button', 'svg'].includes(tag)) return '';
             if (tag === 'br') return '<br>';
 
-            const content = serializeHtmlChildren(node, replacements);
+            if (matches(node, '[data-d-component="divider"]')) return '<hr>';
+            if (matches(node, ':is([data-d-component="caption"], [data-d-component="label"]):not([data-d-inline])')) {
+                return `<p>${serializeHtmlChildren(node, replacements, debugNodes)}</p>`;
+            }
+            if (matches(node, INTERFACE_ROOT_SELECTOR + ', [data-d-component="grid-item"], [data-d-component="carousel-item"], [data-d-component="row"]')) {
+                const content = serializeHtmlChildren(node, replacements, debugNodes).trim();
+                if (!content) return '';
+                const component = node.getAttribute('data-d-component');
+                if (component === 'grid') {
+                    return `<div class="widget-grid" style="--widget-columns:${widgetGridColumns(node)}">${content}</div>`;
+                }
+                if (component === 'grid-item' && matches(node.parentElement, '[data-d-component="grid"]')) {
+                    const wide = node.style.getPropertyValue('--grid-item-column').trim() === `span ${widgetGridColumns(node.parentElement)}`;
+                    return `<div class="widget-grid-item${wide ? ' widget-grid-full' : ''}">${content}</div>`;
+                }
+                if (component === 'carousel') {
+                    return `<div class="widget-grid" style="--widget-columns:2">${content}</div>`;
+                }
+                if (component === 'carousel-item') return `<div class="widget-grid-item">${content}</div>`;
+                return `<div>${content}</div>`;
+            }
+
+            const content = serializeHtmlChildren(node, replacements, debugNodes);
             const blockTags = new Set(['p', 'ul', 'ol', 'li', 'blockquote', 'strong', 'b', 'em', 'i']);
 
             if (/^h[1-6]$/.test(tag)) {
@@ -1383,7 +1630,7 @@
         // pills it replaced. The trailing "Sources" control only repeats what the
         // References list already holds. Serialized straight to escaped output,
         // as processLinks does — page data never becomes a live attribute.
-        function processSourceReferences(clone, format, replacements) {
+        function processSourceReferences(clone, format, replacements, debugNodes) {
             queryAll(clone, '[data-assistant-sources-payload]').forEach(element => {
                 const [first] = sourceReferenceItems(element);
                 if (!first || element.getAttribute('data-content-reference-type') === 'sources_footnote') {
@@ -1395,7 +1642,7 @@
                 const replacement = format === 'markdown'
                     ? `[${escapeMarkdownLinkText(label)}](${escapeMarkdownUrl(first.href)})`
                     : addReplacement(replacements, `<a href="${sanitizeHtml(first.href)}">${sanitizeHtml(label)}</a>`);
-                element.replaceWith(createTextNode(element, replacement));
+                replaceOutputNode(element, createTextNode(element, replacement), debugNodes);
             });
         }
 
@@ -1413,39 +1660,565 @@
             return `\n<div class="references"><strong>References:</strong><ol>${items}</ol></div>`;
         }
 
+        const INTERFACE_ROOT_SELECTOR = '[data-d-component="card"], [data-d-component="box"], [data-d-component="grid"], [data-d-component="carousel"]';
+
+        const INTERFACE_INPUT_SELECTOR = 'input[data-d-component="input"]';
+        const WIDGET_HIDDEN_SELECTOR = '[hidden], [aria-hidden="true"]';
+
+        function widgetGridColumns(grid) {
+            const columns = /^repeat\(\s*([1-6])\s*,\s*minmax\(\s*0(?:px)?\s*,\s*1fr\s*\)\s*\)$/.exec(grid.style.gridTemplateColumns);
+            return columns ? Number(columns[1]) : 2;
+        }
+
+        function widgetMetricCells(row) {
+            if (row.querySelector('img, canvas, video, audio, input, button, a[href], [role="slider"], [data-d-component="divider"]')) return [];
+            if (Array.from(row.childNodes).some(node => node.nodeType === 3 && node.textContent.trim())) return [];
+            return Array.from(row.children).filter(child => normalizeWhitespace(child.textContent))
+                .map(cell => cell.matches('[data-d-component="box"]') && cell.children.length === 1 &&
+                    cell.textContent.trim() === cell.firstElementChild.textContent.trim() ? cell.firstElementChild : cell);
+        }
+
+        function widgetChartBars(item) {
+            return queryAll(item, 'div[data-d-component="box"][style]').filter(bar =>
+                !bar.children.length && !normalizeWhitespace(bar.textContent) && !bar.closest('p') &&
+                bar.style.backgroundColor && /^\d+(?:\.\d+)?(?:%|px)$/.test(bar.style.width) &&
+                /^\d+(?:\.\d+)?(?:%|px)$/.test(bar.style.height));
+        }
+
+        function widgetChartGraphic(bars) {
+            const segments = bars.map(({ style }) => {
+                const width = parseFloat(style.width);
+                const color = style.backgroundColor.trim();
+                const fill = color === 'var(--color-surface-tertiary)' ? '#d1d5db' :
+                    /^rgb\(\d{1,3}, \d{1,3}, \d{1,3}\)$/.test(color) ? color : '#329e86';
+                const size = style.width.endsWith('%') ? `${Math.min(width, 100)}%` : `${width}px`;
+                return `<span style="width:${size};background:${fill}"></span>`;
+            });
+            return `<span class="widget-chart-bars" aria-hidden="true">${segments.join('')}</span>`;
+        }
+
+        function prepareWidgetChartTables(containers, format, replacements, widgetRules) {
+            for (const container of containers.reverse()) {
+                const groups = [];
+                let run = [];
+                for (const item of container.childNodes) {
+                    if (item.nodeType === 8 || (item.nodeType === 3 && !item.textContent.trim())) continue;
+                    const row = matches(item, '[data-d-component="row"]') ? item :
+                        matches(item, '[data-d-component="box"]') ? item.firstElementChild : null;
+                    const cells = matches(row, '[data-d-component="row"]') ? widgetMetricCells(row) : [];
+                    const isChartRow = cells.length === 2 && cells.every(cell => matches(cell, 'p') && !cell.querySelector('br, code, math')) &&
+                        !item.querySelector('img, svg, canvas, video, audio, input, button, a[href], hr, [data-d-component="divider"]') &&
+                        (item === row || Array.from(item.childNodes).every(child => child === row || !normalizeWhitespace(child.textContent)));
+                    const bars = isChartRow ? widgetChartBars(item) : [];
+                    if (bars.length) {
+                        if (!run.length) groups.push(run);
+                        run.push({ item, cells, bars });
+                    } else {
+                        run = [];
+                    }
+                }
+                for (const group of groups) {
+                    if (format === 'markdown' && group.length < 2) continue;
+                    let headers = ['Label', 'Value'];
+                    const previous = group[0].item.previousElementSibling;
+                    const headerCells = matches(previous, '[data-d-component="row"]') ? widgetMetricCells(previous) : [];
+                    if (headerCells.length === 2 && headerCells.every(cell => cell.matches('th, [role="columnheader"]') && normalizeWhitespace(cell.textContent))) {
+                        headers = headerCells.map(cell => normalizeWhitespace(cell.textContent));
+                        previous.remove();
+                    } else {
+                        const units = group.map(({ cells }) => {
+                            const text = normalizeWhitespace(cells[1].textContent);
+                            return /^([\p{Sc}])\s*[+-]?\d/u.exec(text)?.[1] || /\d\s*(%)$/.exec(text)?.[1] || '';
+                        });
+                        if (units[0] && units.every(unit => unit === units[0])) headers[1] = `Value (${units[0]})`;
+                    }
+                    if (format !== 'markdown') {
+                        widgetRules?.(container, 'Chart table with bars');
+                        const rows = group.map(({ cells, bars }) => {
+                            const [label, value] = cells.map(cell => sanitizeHtml(normalizeWhitespace(cell.textContent)));
+                            return `<tr><th scope="row">${label}</th><td>${value}${widgetChartGraphic(bars)}</td></tr>`;
+                        });
+                        const table = `<table class="widget-chart"><thead><tr>${headers.map(label => `<th scope="col">${sanitizeHtml(label)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table>`;
+                        group[0].item.before(createTextNode(container, addReplacement(replacements, table)));
+                        for (const { item } of group) item.remove();
+                        continue;
+                    }
+                    widgetRules?.(container, 'Chart table');
+                    const table = container.ownerDocument.createElement('table');
+                    const header = table.createTHead().insertRow();
+                    for (const label of headers) {
+                        const cell = container.ownerDocument.createElement('th');
+                        cell.textContent = escapeMarkdownLinkText(sanitizeHtml(label)).replace(/[\u0060*_]|~~/g, match => match.replace(/./g, '\\$&'));
+                        header.append(cell);
+                    }
+                    const body = table.createTBody();
+                    group[0].item.before(table);
+                    for (const { item, cells } of group) {
+                        const row = body.insertRow();
+                        for (const cell of cells) {
+                            row.insertCell().textContent = escapeMarkdownLinkText(sanitizeHtml(cell.textContent))
+                                .replace(/[\u0060*_]|~~/g, match => match.replace(/./g, '\\$&'));
+                        }
+                        item.remove();
+                    }
+                }
+            }
+        }
+
+        function widgetInlineLabel(element) {
+            // Moving a block label into a paragraph must not keep block semantics.
+            queryAll(element, '[data-d-component="label"], [data-d-component="caption"]').forEach(label => {
+                label.setAttribute('data-d-inline', '');
+            });
+        }
+
+        function widgetSection(container, text) {
+            const paragraph = container.ownerDocument.createElement('p');
+            const strong = container.ownerDocument.createElement('strong');
+            strong.textContent = text;
+            paragraph.append(strong);
+            return paragraph;
+        }
+
+        function widgetPrefixContent(container, text) {
+            const firstContent = node => Array.from(node.childNodes).find(child =>
+                child.nodeType === 1 || (child.nodeType === 3 && child.textContent.trim()));
+            let first = firstContent(container);
+            while (matches(first, 'div')) first = firstContent(first);
+            // Keep the prefix outside links, lists and code, even when they are
+            // the first content in the button.
+            const block = matches(first, 'p, h1, h2, h3, h4, h5, h6') ? first : container;
+            block.prepend(text);
+        }
+
+        function widgetLiteralText(text, format, replacements) {
+            if (format !== 'markdown') return text;
+            const literal = text.replace(/[\\`*_{}\[\]()<>#!|~&]/g, '\\$&')
+                .replace(/^([+-])(?=\s)/, '\\$1').replace(/^(\d+)\.(?=\s)/, '$1\\.');
+            return addReplacement(replacements, literal);
+        }
+
+        function widgetControlLabels(clone) {
+            const elements = [clone, ...queryAll(clone, '[id]')];
+            const ids = new Map(elements.filter(node => node.id).map(node => [node.id, node]));
+            const labels = new Map();
+            queryAll(clone, 'label[for]').forEach(label => {
+                if (!labels.has(label.htmlFor)) labels.set(label.htmlFor, []);
+                labels.get(label.htmlFor).push(label);
+            });
+            const result = new Map();
+            queryAll(clone, 'input, button, [role="checkbox"], [role="radio"]').forEach(control => {
+                if (control.closest('pre, code, code-block')) return;
+                const references = (control.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean);
+                const referenced = [...new Set(references)].map(id => ids.get(id)).filter(Boolean);
+                const nodes = referenced.length ? referenced :
+                    labels.get(control.id) || (control.closest('label') ? [control.closest('label')] : []);
+                // Explicit ARIA references can name a control from hidden text.
+                const names = nodes.filter(node => !node.closest('pre, code, code-block') &&
+                    (referenced.length || !node.closest(WIDGET_HIDDEN_SELECTOR)));
+                result.set(control, { nodes: names, scopes: names.map(node => node.closest(INTERFACE_ROOT_SELECTOR)),
+                    name: normalizeWhitespace(control.getAttribute('aria-label') || '') });
+            });
+            return result;
+        }
+
+        function widgetLabelContent(nodes, doc) {
+            const fragment = doc.createDocumentFragment();
+            nodes.forEach((node, index) => {
+                if (index) fragment.append(' ');
+                const copy = node.cloneNode(true);
+                queryAll(copy, 'input, button, [role="checkbox"], [role="radio"]').forEach(control => control.remove());
+                fragment.append(...copy.childNodes);
+            });
+            while (fragment.firstChild?.nodeType === 3 && !fragment.firstChild.textContent.trim()) fragment.firstChild.remove();
+            while (fragment.lastChild?.nodeType === 3 && !fragment.lastChild.textContent.trim()) fragment.lastChild.remove();
+            if (fragment.firstChild?.nodeType === 3) fragment.firstChild.nodeValue = fragment.firstChild.nodeValue.trimStart();
+            if (fragment.lastChild?.nodeType === 3) fragment.lastChild.nodeValue = fragment.lastChild.nodeValue.trimEnd();
+            return fragment;
+        }
+
+        function prepareWidgetMeaning(clone, widgetElements, options) {
+            const { format, replacements, widgetRules, debugNodes, controlLabels, liveInputs } = options;
+            // A named list can provide context that is absent from its visible
+            // items. Preserve that semantic name in the static export, while
+            // avoiding a duplicate when the same wording is already visible.
+            widgetElements('[role="list"][aria-label]').forEach(list => {
+                const label = normalizeWhitespace(list.getAttribute('aria-label'));
+                if (!label || normalizeWhitespace(list.textContent).toLowerCase()
+                    .includes(label.toLowerCase())) return;
+                const previous = list.previousElementSibling;
+                if (/^h[1-6]$/.test(previous?.localName || '') &&
+                    normalizeWhitespace(previous.textContent).toLowerCase() === label.toLowerCase()) return;
+                list.before(widgetSection(list, widgetLiteralText(label, format, replacements)));
+                widgetRules?.(list, 'Accessible list name as text');
+            });
+
+            widgetElements('[data-d-component="card"]').forEach(card => {
+                if (!card.closest('[data-d-component="grid-item"]')) return;
+                const children = Array.from(card.children);
+                const divider = children.find(child => child.matches('[data-d-component="divider"]'));
+                if (!divider) return;
+                const introduction = children.slice(0, children.indexOf(divider));
+                const price = introduction.findIndex(child => /^h[1-6]$/.test(child.localName) &&
+                    /^\p{Sc}\s*[+-]?\d[\d,.]*(?:\s*\/\s*\w+)?$/u.test(normalizeWhitespace(child.textContent)));
+                if (price < 1 || !introduction.slice(0, price).some(child => normalizeWhitespace(child.textContent))) return;
+                const features = children.slice(children.indexOf(divider) + 1);
+                if (features.length < 2 || !features.every(child => child.matches('p'))) return;
+                const list = clone.ownerDocument.createElement('ul');
+                features[0].before(widgetSection(card, 'Features'), list);
+                for (const feature of features) {
+                    const item = clone.ownerDocument.createElement('li');
+                    item.append(...feature.childNodes);
+                    replaceOutputNode(feature, item, debugNodes);
+                    list.append(item);
+                }
+                widgetRules?.(card, 'Plan features as a list');
+            });
+            // Keep semantic icon labels before the UI cleanup removes their SVGs.
+            widgetElements('[data-d-component="icon"]').forEach(icon => {
+                const label = normalizeWhitespace(icon.getAttribute('aria-label') || icon.getAttribute('title') ||
+                    icon.querySelector('svg title')?.textContent || '');
+                const name = icon.getAttribute('data-icon') || icon.getAttribute('data-icon-name') || icon.getAttribute('data-d-name');
+                const symbol = /^(?:check|check-circle|checkmark)$/.test(name) ? '✓' : /^(?:x|x-circle|cross)$/.test(name) ? '✗' : '';
+                if (!label && !symbol) return;
+                const span = clone.ownerDocument.createElement('span');
+                span.textContent = widgetLiteralText(`${label || symbol} `, format, replacements);
+                replaceOutputNode(icon, span, debugNodes);
+                widgetRules?.(span.parentElement, 'Accessible icon meaning as text');
+            });
+
+            // Inline source badges use a tiny favicon as decoration beside text.
+            queryAll(clone, 'span[data-d-inline][role="button"]').forEach(badge => {
+                if (badge.closest('pre, code, code-block') || !normalizeWhitespace(badge.textContent)) return;
+                let changed = false;
+                queryAll(badge, 'img').forEach(image => {
+                    const frame = image.parentElement;
+                    const width = image.style.width || frame?.style.width;
+                    const height = image.style.height || frame?.style.height;
+                    if (!/^\d+(?:\.\d+)?px$/.test(width) || !/^\d+(?:\.\d+)?px$/.test(height) ||
+                        parseFloat(width) > 24 || parseFloat(height) > 24 ||
+                        [image, frame].some(node => ['alt', 'aria-label', 'title'].some(key => normalizeWhitespace(node?.getAttribute(key))))) return;
+                    image.remove();
+                    changed = true;
+                });
+                const texts = queryAll(badge, '[data-d-component="text"][data-d-inline]');
+                texts.forEach((text, index) => {
+                    if (index && /^\+\d+$/.test(text.textContent.trim())) text.prepend(' ');
+                });
+                if (changed) widgetRules?.(badge, 'Source badge as text');
+            });
+
+            // A linked label supplies the content of an otherwise empty control.
+            const controls = widgetElements('input[type="checkbox"], input[type="radio"], [role="checkbox"], [role="radio"], button[id]');
+            controls.forEach(control => {
+                if (!clone.contains(control)) return;
+                const association = controlLabels.get(control) || { nodes: [], name: '' };
+                const label = association.nodes.length === 1 && matches(association.nodes[0], 'label') ? association.nodes[0] : null;
+                const isCheck = control.matches('[role="checkbox"], [role="radio"], input[type="checkbox"], input[type="radio"]');
+                if (!isCheck && (!label || normalizeWhitespace(control.textContent))) return;
+                if (control.querySelector('img, canvas') || association.nodes.some(node => node.querySelector('img, canvas'))) return;
+                // Replacing a shared enclosing label would also remove its other
+                // controls. Preserve that structure rather than dropping fields.
+                if (label?.contains(control) && queryAll(label, 'input, button, [role="checkbox"], [role="radio"]').length > 1) return;
+                const content = widgetLabelContent(association.nodes, clone.ownerDocument);
+                const labelText = normalizeWhitespace(content.textContent) || association.name;
+                if (!normalizeWhitespace(content.textContent) && association.name) content.append(widgetLiteralText(association.name, format, replacements));
+                const ownText = normalizeWhitespace(control.textContent);
+                if (ownText && !association.nodes.some(node => node.contains(control)) && ownText !== labelText) {
+                    if (normalizeWhitespace(content.textContent)) content.append(' — ');
+                    content.append(...control.childNodes);
+                }
+                if (!normalizeWhitespace(content.textContent)) return;
+                const item = clone.ownerDocument.createElement('li');
+                let state = control.getAttribute('aria-checked');
+                if (control.matches('input')) {
+                    const live = liveInputs.get(control) || control;
+                    state = live.indeterminate || state === 'mixed' ? 'mixed' : live.checked ? 'true' : 'false';
+                }
+                if (state === null && /^(?:checked|unchecked)$/.test(control.getAttribute('data-state'))) {
+                    state = control.getAttribute('data-state') === 'checked' ? 'true' : 'false';
+                }
+                const radio = control.matches('[role="radio"], input[type="radio"]');
+                const prefix = radio ? (state === 'true' ? '(selected) ' : state === 'false' ? '(not selected) ' : '') :
+                    state === 'true' ? '[x] ' : state === 'false' ? '[ ] ' : state === 'mixed' ? '(partially checked) ' : '';
+                item.append(content);
+                if (prefix) widgetPrefixContent(item, prefix);
+                widgetInlineLabel(item);
+                const list = clone.ownerDocument.createElement('ul');
+                list.append(item);
+                widgetRules?.(control, 'Checklist item and known state');
+                const target = label?.contains(control) ? label : control;
+                replaceOutputNode(target, list, debugNodes);
+                if (debugNodes?.has(control)) debugNodes.set(list, debugNodes.get(control));
+                if (label && label !== target) label.remove();
+            });
+
+            // Group only sibling choices or grids wholly made of choice buttons.
+            const choiceButtons = widgetElements('button[data-d-component="pressable"], button[data-d-component="button"]')
+                .filter(button => normalizeWhitespace(button.textContent) && !button.querySelector('img, input'));
+            const groups = new Map();
+            for (const button of choiceButtons) {
+                const item = button.parentElement;
+                const grid = matches(item, '[data-d-component="grid-item"]') && item.children.length === 1 &&
+                    normalizeWhitespace(item.textContent) === normalizeWhitespace(button.textContent) ? item.parentElement : null;
+                const parent = matches(grid, '[data-d-component="grid"]') ? grid : item;
+                if (!groups.has(parent)) groups.set(parent, new Map());
+                const kind = button.getAttribute('data-d-component');
+                if (!groups.get(parent).has(kind)) groups.get(parent).set(kind, []);
+                groups.get(parent).get(kind).push(button);
+            }
+            for (const [parent, kinds] of groups) for (const [kind, buttons] of kinds) {
+                if (buttons.length < 2) continue;
+                const grid = matches(parent, '[data-d-component="grid"]');
+                const units = buttons.map(button => grid ? button.parentElement : button);
+                // Do not move captions or other content across a group of choices.
+                if (units.some((unit, index) => {
+                    if (!index) return false;
+                    for (let node = units[index - 1].nextSibling; node && node !== unit; node = node.nextSibling) {
+                        if (node.nodeType !== 8 && (node.nodeType !== 3 || node.textContent.trim())) return true;
+                    }
+                    return units[index - 1].nextElementSibling !== unit;
+                })) continue;
+                if (grid && units.length !== parent.children.length) continue;
+                const list = clone.ownerDocument.createElement('ul');
+                units[0].before(widgetSection(parent, kind === 'pressable' ? 'Options' : 'Actions'), list);
+                buttons.forEach((button, index) => {
+                    const item = clone.ownerDocument.createElement('li');
+                    item.append(...button.childNodes);
+                    while (item.firstChild?.nodeType === 3 && !item.firstChild.textContent.trim()) item.firstChild.remove();
+                    const status = (button.matches('[aria-pressed="true"], [aria-checked="true"], [aria-selected="true"]') ? '✓ ' : '') +
+                        (button.disabled || button.getAttribute('aria-disabled') === 'true' ? '(disabled) ' : '');
+                    if (status) widgetPrefixContent(item, status);
+                    // Choice identifiers are labels, not document sections.
+                    queryAll(item, 'h1, h2, h3, h4, h5, h6').forEach(heading => {
+                        const span = clone.ownerDocument.createElement('span');
+                        span.append(...heading.childNodes, ' ');
+                        heading.replaceWith(span);
+                    });
+                    widgetRules?.(button, 'Options as a list');
+                    replaceOutputNode(button, item, debugNodes);
+                    list.append(item);
+                    if (grid) units[index].remove();
+                });
+                // The converted options form one list, not two grid columns for
+                // the label and the list itself.
+                if (grid) parent.setAttribute('data-d-component', 'box');
+            }
+        }
+
+        function prepareRenderedInterface(clone, liveInputs, controlLabels, format, replacements, widgetRules, debugNodes) {
+            const widgetElements = selector => [...(matches(clone, selector) ? [clone] : []), ...queryAll(clone, selector)]
+                .filter(element => element.closest(INTERFACE_ROOT_SELECTOR) && !element.closest(WIDGET_HIDDEN_SELECTOR + ', pre, code, code-block'));
+            const textInputTypes = new Set(['text', 'search', 'number', 'email', 'tel', 'url', 'date', 'time',
+                'datetime-local', 'month', 'week', 'color']);
+            const inputRegions = widgetElements(INTERFACE_INPUT_SELECTOR + ', [data-d-component="slider"]').filter(element =>
+                matches(element, '[data-d-component="slider"]') ? element.querySelector('[role="slider"]') : textInputTypes.has(element.type));
+            // Add section labels only to calculators with an input region followed
+            // by a separate results grid. No values are calculated or inferred.
+            widgetElements('[data-d-component="card"]').forEach(card => {
+                const children = Array.from(card.children);
+                const input = children.find(child => inputRegions.some(input => child === input || child.contains(input)));
+                const results = children.find(child => child.matches('[data-d-component="grid"]') &&
+                    !child.querySelector('input, button, [data-d-component="slider"]') &&
+                    queryAll(child, 'h1, h2, h3, h4, h5, h6').some(heading => /\d/.test(heading.textContent)) && children.indexOf(child) > children.indexOf(input));
+                if (!input || !results) return;
+                if (normalizeWhitespace(input.previousElementSibling?.textContent).toLowerCase() !== 'inputs') input.before(widgetSection(card, 'Inputs'));
+                if (normalizeWhitespace(results.previousElementSibling?.textContent).toLowerCase() !== 'results') results.before(widgetSection(card, 'Results'));
+                widgetRules?.(card, 'Calculator inputs and results');
+            });
+            prepareWidgetMeaning(clone, widgetElements, { format, replacements, widgetRules, debugNodes, controlLabels, liveInputs });
+            widgetElements(INTERFACE_INPUT_SELECTOR).forEach(input => {
+                const liveInput = liveInputs.get(input);
+                if (!liveInput?.value || !textInputTypes.has(liveInput.type)) return;
+                widgetRules?.(input, 'Input value as text');
+                const paragraph = clone.ownerDocument.createElement('p');
+                if (format === 'markdown' && liveInput.type !== 'number') {
+                    const literal = liveInput.value.replace(/[!-\/:-@\[-`{-~]/g, '\\$&');
+                    paragraph.textContent = addReplacement(replacements, literal);
+                } else {
+                    paragraph.textContent = liveInput.value;
+                }
+                const association = controlLabels.get(input);
+                const labels = association?.nodes || [];
+                const label = labels.length === 1 && matches(labels[0], 'label') ? labels[0] : null;
+                const box = input.closest(INTERFACE_ROOT_SELECTOR);
+                const wrapping = label?.contains(input);
+                const pairable = labels.length && labels.every(node =>
+                    !node.closest('pre, code, code-block') && !node.querySelector('img, canvas, button, a[href]') &&
+                    (!node.querySelector('input') || (node === label && wrapping && node.querySelectorAll('input').length === 1))) &&
+                    labels.some(node => normalizeWhitespace(node.textContent));
+                if (pairable) {
+                    paragraph.prepend(widgetLabelContent(labels, clone.ownerDocument), ' — ');
+                    widgetInlineLabel(paragraph);
+                    if (wrapping) {
+                        replaceOutputNode(label, paragraph, debugNodes);
+                        if (debugNodes?.has(input)) debugNodes.set(paragraph, debugNodes.get(input));
+                        return;
+                    }
+                    // Standalone ARIA references may also be section headings or
+                    // prose. Copy their names without deleting that source content.
+                    if (label && association.scopes[0] === box) label.remove();
+                } else if (association?.name) {
+                    paragraph.prepend(widgetLiteralText(association.name, format, replacements), ' — ');
+                }
+                replaceOutputNode(input, paragraph, debugNodes);
+            });
+
+            widgetElements('[data-d-component="slider"]').forEach(slider => {
+                const thumbs = queryAll(slider, '[role="slider"]');
+                if (!thumbs.length) return;
+                widgetRules?.(slider, 'Slider value and range as text');
+                const paragraph = clone.ownerDocument.createElement('p');
+                const values = thumbs.map(thumb => thumb.getAttribute('aria-valuetext') || thumb.getAttribute('aria-valuenow')).filter(Boolean);
+                const min = thumbs[0].getAttribute('aria-valuemin');
+                const max = thumbs[0].getAttribute('aria-valuemax');
+                const labelRow = slider.previousElementSibling;
+                // Many sliders print their current value next to the label.
+                const labelCells = matches(labelRow, '[data-d-component="row"]') ? widgetMetricCells(labelRow) : [];
+                const visibleValue = labelCells.length === 2 && labelCells[0].matches('label, p') &&
+                    (labelCells[0].matches('label') || labelCells[0].querySelector('label')) ? labelCells[1].textContent.trim() : '';
+                const numberValue = text => {
+                    const numeric = /^[^\d+-]*([+-]?\d+(?:,\d{3})*(?:\.\d+)?)[^\d]*$/.exec(text);
+                    return numeric ? Number(numeric[1].replace(/,/g, '')) : NaN;
+                };
+                const repeatsValue = values.length === 1 && visibleValue && (visibleValue === values[0] ||
+                    numberValue(visibleValue) === Number(values[0]));
+                const range = min !== null && max !== null ? `Range ${min} to ${max}` : '';
+                let marks = queryAll(slider, '[data-mark]').map(mark => normalizeWhitespace(mark.textContent)).filter(Boolean);
+                // Some slider implementations render tick labels without a mark
+                // attribute. Keep their visible leaf text rather than discarding it.
+                if (!marks.length) marks = queryAll(slider, '*').filter(mark => !mark.children.length &&
+                    !mark.closest('[role="slider"], svg, script, style, button, [hidden], [aria-hidden="true"]'))
+                    .map(mark => normalizeWhitespace(mark.textContent)).filter(Boolean);
+                marks = [...new Set(marks)];
+                paragraph.textContent = widgetLiteralText([repeatsValue ? '' : values.join(' to '), range, ...marks].filter(Boolean).join(' · '), format, replacements);
+                slider.replaceWith(paragraph);
+            });
+
+            widgetElements('button[data-d-component="button"], button[data-d-component="pressable"]').forEach(button => {
+                // Image overlay controls have accessible names but no visible label.
+                if (!normalizeWhitespace(button.textContent)) return;
+                widgetRules?.(button, 'Button label and selection as text');
+                const wrapper = clone.ownerDocument.createElement('div');
+                wrapper.setAttribute('data-d-component', 'box');
+                const prefix = (button.matches('[data-d-component="button"]') ? 'Action: ' : '') +
+                    (button.disabled || button.getAttribute('aria-disabled') === 'true' ? '(disabled) ' : '') +
+                    (button.matches('[aria-pressed="true"], [aria-checked="true"], [aria-selected="true"]') ? '✓ ' : '');
+                wrapper.append(...button.childNodes);
+                if (prefix) widgetPrefixContent(wrapper, prefix);
+                replaceOutputNode(button, wrapper, debugNodes);
+            });
+
+            widgetElements('strong + strong').reverse().forEach(strong => {
+                if (strong.previousSibling !== strong.previousElementSibling) return;
+                strong.previousElementSibling.append(...strong.childNodes);
+                strong.remove();
+            });
+
+            widgetElements('h1, h2, h3, h4, h5, h6').forEach(heading => {
+                // Large figures with short units are typography, not sections.
+                if (!/^\s*[^\p{L}\d]*\d[\d,.]*(?:\s*[-–—]\s*[^\p{L}\d]*\d[\d,.]*)?(?:\s*(?:[%×x]|[kmbt]|months?|years?|days?|hours?|minutes?|seconds?|mins?|secs?|usd|eur|gbp))?\+?\s*$/iu.test(heading.textContent) ||
+                    !heading.closest('[data-d-component="grid-item"]')) return;
+                const hasCaption = [heading.parentElement, heading.closest('[data-d-component="grid-item"]')].some(parent =>
+                    Array.from(parent.children).some(child => matches(child, '[data-d-component="caption"]')));
+                if (!hasCaption && !/[\p{Sc}%×x+\p{L}]/u.test(heading.textContent)) return;
+                const paragraph = clone.ownerDocument.createElement('p');
+                paragraph.append(...heading.childNodes);
+                replaceOutputNode(heading, paragraph, debugNodes);
+                widgetRules?.(paragraph, 'Metric value as text');
+            });
+
+            const containers = widgetElements(INTERFACE_ROOT_SELECTOR);
+            prepareWidgetChartTables(containers, format, replacements, widgetRules);
+            widgetElements('[data-d-component="row"]').forEach(row => {
+                const cells = widgetMetricCells(row);
+                if (cells.length === 2 && cells.every(cell => cell.matches('p, label'))) {
+                    widgetRules?.(row, 'Label and value on one line');
+                    const paragraph = clone.ownerDocument.createElement('p');
+                    paragraph.append(...cells[0].childNodes);
+                    paragraph.append(' — ', ...cells[1].childNodes);
+                    widgetInlineLabel(paragraph);
+                    replaceOutputNode(row, paragraph, debugNodes);
+                }
+            });
+        }
+
         function serializeMessageContent(element, format, options = {}) {
             const clone = element.cloneNode(true);
             const replacements = [];
+            const debugWidgets = options.debugWidgets;
+            const debugNodes = debugWidgets ? new WeakMap() : null;
+            if (debugNodes) {
+                const originals = [element, ...queryAll(element, WIDGET_DEBUG_SELECTOR)];
+                const copies = [clone, ...queryAll(clone, WIDGET_DEBUG_SELECTOR)];
+                originals.forEach((node, index) => {
+                    const widget = debugWidgets.get(node);
+                    if (widget) debugNodes.set(copies[index], widget);
+                });
+            }
+            const recordRule = debugNodes ? (node, rule) => {
+                for (let ancestor = node; ancestor; ancestor = ancestor.parentElement) {
+                    const widget = debugNodes.get(ancestor);
+                    if (widget) widget.rules.add(rule);
+                }
+            } : undefined;
+            const restoreWidgetOutput = cleanup => {
+                for (const widget of debugWidgets.values()) {
+                    if (widget.content !== undefined) widget.content = restoreReplacements(cleanup(widget.content), replacements).trim();
+                }
+            };
 
             annotatePreWrapElements(element, clone);
-            const mediaSources = annotateMediaSources(element, clone, options.imageBudget || createImageBudget(options));
+            const imageBudget = options.imageBudget || createImageBudget(options);
+            const mediaSources = annotateMediaSources(element, clone);
+            let liveInputs;
+            let controlLabels;
+            if (clone.querySelector(INTERFACE_ROOT_SELECTOR) || matches(clone, INTERFACE_ROOT_SELECTOR)) {
+                const originalInputs = queryAll(element, 'input');
+                liveInputs = new Map(queryAll(clone, 'input')
+                    .map((input, index) => [input, originalInputs[index]]));
+                controlLabels = widgetControlLabels(clone);
+                queryAll(clone, WIDGET_HIDDEN_SELECTOR).forEach(element => {
+                    if (element.closest(INTERFACE_ROOT_SELECTOR) || element.querySelector(INTERFACE_ROOT_SELECTOR)) element.remove();
+                });
+            }
             const citations = collectCitations(clone);
-            processSourceReferences(clone, format, replacements);
+            if (options.details) options.details.citations = citations;
+            processSourceReferences(clone, format, replacements, debugNodes);
             // Cards implemented as buttons disappear with the rest of the UI if
             // they are not converted first (issue #32).
-            processCards(clone, format, replacements);
+            processCards(clone, format, replacements, debugNodes);
+            if (liveInputs) prepareRenderedInterface(clone, liveInputs, controlLabels, format, replacements, recordRule, debugNodes);
             removeUiElements(clone);
             if (options.stripMessageMetadata) {
                 queryAll(clone, MESSAGE_TIMESTAMP_SELECTOR).forEach(element => element.remove());
             }
             processCodeBlocks(clone, format, replacements);
             processMath(clone);
-            processMedia(clone, format, replacements, mediaSources);
-            processLinks(clone, format, replacements);
-            processTables(clone, format, replacements);
+            processMedia(clone, format, replacements, mediaSources, imageBudget, debugNodes, options.pageImages, options.imageTurn);
+            processLinks(clone, format, replacements, debugNodes);
+            processTables(clone, format, replacements, debugNodes);
 
+            const debugRoot = debugNodes?.get(clone);
             if (format === 'markdown') {
                 if (isVerbatimTextElement(clone)) {
-                    return preWrapText(clone).trim();
+                    const text = preWrapText(clone).trim();
+                    if (debugRoot) debugRoot.content = text;
+                    return text;
                 }
 
-                const markdown = cleanMarkdown(serializeMarkdownChildren(clone, { replacements }));
+                const markdown = cleanMarkdown(serializeMarkdownChildren(clone, { replacements, debugNodes }));
+                if (debugRoot) debugRoot.content = markdown;
+                if (debugWidgets) restoreWidgetOutput(cleanMarkdown);
                 return (restoreReplacements(markdown, replacements) + renderReferences(citations, format)).trim();
             }
 
-            const html = serializeHtmlChildren(clone, replacements)
+            const html = (matches(clone, INTERFACE_ROOT_SELECTOR) ? serializeHtmlNode(clone, replacements, debugNodes) :
+                serializeHtmlChildren(clone, replacements, debugNodes))
                 .replace(/\n{3,}/g, '\n\n')
                 .trim();
+            if (debugRoot) debugRoot.content = html;
+            if (debugWidgets) restoreWidgetOutput(output => output.replace(/\n{3,}/g, '\n\n'));
             return restoreReplacements(html, replacements) + renderReferences(citations, format);
         }
 
@@ -1597,21 +2370,347 @@
             return { sender: index % 2 === 0 ? 'You' : provider.assistantName, reliable: false };
         }
 
-        function captureMessage(state, messageElement, provider, format) {
+        function renderedInterfaceMessageId(element, provider, assistantIds) {
+            const sender = identifySender(element, 1, provider);
+            if (sender.reliable && sender.sender === 'You') return '';
+            const ids = new Set(providerIds(providerMessageId(element, provider)).filter(id => assistantIds.has(id)));
+            return ids.size === 1 ? ids.values().next().value : '';
+        }
+
+        function hasRenderedInterface(scope) {
+            const hidden = '[hidden], [aria-hidden="true"]';
+            return [scope, ...queryAll(scope, INTERFACE_ROOT_SELECTOR)].some(node =>
+                matches(node, INTERFACE_ROOT_SELECTOR) && !node.closest(hidden));
+        }
+
+        function widgetDiagnosticMarkup(root) {
+            let remaining = 32;
+            const describe = (element, depth) => {
+                if (remaining-- <= 0 || depth > 7) return '<!-- truncated -->';
+                const tag = element.localName;
+                if (!/^(?:a|article|button|canvas|div|figure|h[1-6]|img|input|label|li|p|section|span|strong|svg|table|tbody|td|tr|ul|ol)$/.test(tag)) {
+                    return '<!-- element omitted -->';
+                }
+                const component = element.getAttribute('data-d-component');
+                const attributes = [
+                    /^(?:box|card|carousel|carousel-item|grid|grid-item|row|text|caption|title|image|svg|slider|input|label|button|pressable|divider|icon|spacer)$/.test(component)
+                        ? ` data-d-component="${component}"` : '',
+                    ...['data-message-id', 'data-message-uuid', 'data-chatgpt-search-message-ids', 'data-chatgpt-search-unit-key', 'data-turn-key', 'src']
+                        .filter(name => element.hasAttribute(name)).map(name => ` ${name}="[redacted]"`),
+                    ...['data-message-author-role', 'data-message-role']
+                        .filter(name => /^(?:assistant|user)$/.test(element.getAttribute(name)))
+                        .map(name => ` ${name}="${element.getAttribute(name)}"`),
+                    element.hasAttribute('hidden') ? ' hidden' : '',
+                    element.getAttribute('aria-hidden') === 'true' ? ' aria-hidden="true"' : ''
+                ].join('');
+                if (tag === 'img' || tag === 'input') return `<${tag}${attributes}>`;
+                const children = [];
+                for (const child of element.children) {
+                    children.push(describe(child, depth + 1));
+                    if (remaining <= 0) break;
+                }
+                return `<${tag}${attributes}>${children.join('')}</${tag}>`;
+            };
+            return describe(root, 0);
+        }
+
+        function redactWidgetText(value) {
+            // Debug output can contain HTML entities inside Markdown text (for
+            // example, `&#39;`). Redact the character represented by an entity,
+            // rather than changing the entity spelling into invalid markup. A
+            // short allowlist covers common punctuation and whitespace entities;
+            // unknown names are masked completely so encoded text cannot bypass
+            // redaction.
+            const namedEntities = {
+                amp: '&', apos: "'", gt: '>', lt: '<', quot: '"', nbsp: ' ',
+                ndash: '–', mdash: '—', hellip: '…', lsquo: '‘', rsquo: '’',
+                ldquo: '“', rdquo: '”', bull: '•', middot: '·', copy: '©',
+                reg: '®', trade: '™', euro: '€', pound: '£', yen: '¥', cent: '¢',
+                deg: '°', plusmn: '±', times: '×', divide: '÷'
+            };
+            const decodeEntity = entity => {
+                const numeric = /^&#(?:x([\da-f]+)|(\d+));$/i.exec(entity);
+                if (numeric) {
+                    const codePoint = Number.parseInt(numeric[1] || numeric[2], numeric[1] ? 16 : 10);
+                    if (codePoint > 0 && codePoint <= 0x10ffff && !(codePoint >= 0xd800 && codePoint <= 0xdfff)) {
+                        return String.fromCodePoint(codePoint);
+                    }
+                    return 'x';
+                }
+                return namedEntities[entity.slice(1, -1).toLowerCase()] ?? 'x';
+            };
+            let decoded = String(value);
+            // A serialized text value may itself contain an escaped entity (for
+            // example `&amp;quot;` in an attribute preview). Decode only a few
+            // layers, enough to preserve its punctuation without unbounded work.
+            for (let depth = 0; depth < 3; depth++) {
+                const next = decoded.replace(/&(?:#(?:x[\da-f]+|\d+)|[a-z][a-z\d]+);/gi, decodeEntity);
+                if (next === decoded) break;
+                decoded = next;
+            }
+            return decoded.replace(/[\p{L}\p{M}]/gu, 'x').replace(/\p{N}/gu, '0')
+                .replace(/[^\s\x20-\x7e]/gu, '•');
+        }
+
+        const WIDGET_COMPONENT_NAMES = /^(?:card|box|grid|grid-item|row|col|text|caption|title|image|svg|carousel|carousel-item|slider|input|label|button|pressable|divider|icon|spacer|list|listitem)$/;
+        const WIDGET_DEBUG_SELECTOR = '[data-d-component]';
+
+        // Repro fixtures retain layout and text-node boundaries. Rebuild markup
+        // from an allowlist so the downloaded HTML carries no active page code.
+        function widgetReproMarkup(root, prefix, includeUnknown = false) {
+            let remaining = 1200;
+            const aliases = new Map();
+            const alias = value => {
+                if (!aliases.has(value)) aliases.set(value, `fixture-${prefix}-${aliases.size + 1}`);
+                return aliases.get(value);
+            };
+            const describe = (node, depth) => {
+                if (--remaining < 0 || depth > 64) return '<!-- fixture limit reached -->';
+                if (node.nodeType === 3) return sanitizeHtml(redactWidgetText(node.nodeValue.slice(0, 500)));
+                if (node.nodeType !== 1) return '';
+                const name = node.localName;
+                if (['script', 'style', 'iframe', 'object', 'template', 'link', 'meta'].includes(name)) return '';
+                const tag = /^(?:a|article|b|blockquote|br|button|canvas|code|div|em|figure|figcaption|h[1-6]|hr|img|input|label|li|p|picture|pre|section|source|span|strong|table|tbody|td|th|thead|tr|ul|ol)$/.test(name) ? name : 'div';
+                const attributes = [];
+                for (const key of ['data-d-component', 'data-d-direction', 'data-d-align', 'data-d-variant', 'data-d-size', 'data-d-weight',
+                    'data-d-text-align', 'data-message-author-role', 'data-message-role', 'role', 'type']) {
+                    const value = node.getAttribute(key);
+                    if (includeUnknown && key === 'data-d-component' && value !== null && !WIDGET_COMPONENT_NAMES.test(value)) {
+                        attributes.push(' data-d-component="unknown"');
+                        continue;
+                    }
+                    if (/^(?:assistant|user|card|box|grid|grid-item|row|col|text|caption|title|image|svg|carousel|carousel-item|slider|input|label|button|pressable|divider|icon|spacer|center|start|end|left|right|default|transparent|normal|medium|semibold|bold|xs|sm|md|lg|xl|2xl|list|listitem|number|range|checkbox|radio|group|radiogroup|columnheader|rowheader|password|hidden|search|email|tel|url|date|time|datetime-local|month|week|color|file|submit|reset)$/.test(value)) {
+                        attributes.push(` ${key}="${value}"`);
+                    }
+                }
+                for (const key of ['hidden', 'disabled', 'data-mark', 'data-d-inline', 'data-d-image-frame', 'data-d-auto-spacing', 'data-d-has-width', 'data-d-has-height']) {
+                    if (node.hasAttribute(key)) attributes.push(` ${key}`);
+                }
+                if (tag === 'input' && node.checked) attributes.push(' checked');
+                if (tag === 'input' && node.type === 'checkbox' && node.indeterminate) attributes.push(' aria-checked="mixed"');
+                for (const key of ['aria-checked', 'aria-pressed', 'aria-selected', 'aria-disabled']) {
+                    if (key === 'aria-checked' && tag === 'input' && node.type === 'checkbox' && node.indeterminate) continue;
+                    const value = node.getAttribute(key);
+                    if (/^(?:true|false|mixed)$/.test(value)) attributes.push(` ${key}="${value}"`);
+                }
+                for (const key of ['aria-label', 'aria-valuetext', 'title']) {
+                    if (node.hasAttribute(key)) attributes.push(` ${key}="${sanitizeHtml(redactWidgetText(node.getAttribute(key)).slice(0, 200))}"`);
+                }
+                for (const key of ['data-state', 'data-icon', 'data-icon-name', 'data-d-name']) {
+                    const value = node.getAttribute(key);
+                    if (/^(?:checked|unchecked|indeterminate|on|off|check|check-circle|checkmark|x|x-circle|cross)$/.test(value)) attributes.push(` ${key}="${value}"`);
+                }
+                if (node.getAttribute('aria-hidden') === 'true') attributes.push(' aria-hidden="true"');
+                for (const key of ['id', 'for', 'aria-labelledby', 'data-message-id', 'data-message-uuid',
+                    'data-chatgpt-search-message-ids', 'data-turn-key']) {
+                    const value = node.getAttribute(key);
+                    if (value?.trim()) attributes.push(` ${key}="${value.trim().split(/\s+/).slice(0, 20).map(alias).join(' ')}"`);
+                }
+                const unitKey = node.getAttribute('data-chatgpt-search-unit-key');
+                if (unitKey) {
+                    const role = /:(assistant|user)$/.exec(unitKey)?.[0] || '';
+                    attributes.push(` data-chatgpt-search-unit-key="${alias(unitKey)}${role}"`);
+                }
+                if (node.hasAttribute('alt')) attributes.push(` alt="${sanitizeHtml(redactWidgetText(node.getAttribute('alt')).slice(0, 200))}"`);
+                if (tag === 'img' || tag === 'source') {
+                    const source = node.getAttribute('src');
+                    const graphicText = redactWidgetText(svgImageLabel(node));
+                    const placeholder = node.getAttribute('data-d-component') === 'svg' || WIDGET_SVG_PREFIX.test(source || '')
+                        ? 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32">' +
+                            (graphicText ? `<desc>${sanitizeHtml(graphicText)}</desc>` : '') + '<rect width="64" height="32" fill="#aaa"/></svg>')
+                        : /^https?:\/\//i.test(source || '') ? 'https://example.invalid/widget-image.png'
+                            : 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+                    for (const key of ['src', 'data-src', 'srcset', 'data-srcset']) {
+                        if (node.hasAttribute(key)) attributes.push(` ${key}="${node.getAttribute(key).trim() ? sanitizeHtml(placeholder) : ''}"`);
+                    }
+                    const loading = node.getAttribute('loading');
+                    if (loading === 'lazy' || loading === 'eager') attributes.push(` loading="${loading}"`);
+                    if (node.hasAttribute('sizes')) attributes.push(' sizes="100vw"');
+                    if (tag === 'source' && node.hasAttribute('media')) attributes.push(' media="(min-width: 1px)"');
+                }
+                if (tag === 'a' && node.hasAttribute('href')) attributes.push(' href="#example-link"');
+                if (includeUnknown && tag === 'input' && !/^(?:password|hidden|file)$/.test(node.type) && node.value) {
+                    attributes.push(` value="${sanitizeHtml(redactWidgetText(node.value).slice(0, 200))}"`);
+                } else if (tag === 'input' && node.getAttribute('type') === 'number' && node.hasAttribute('value')) {
+                    attributes.push(' value="42"');
+                }
+                for (const key of ['aria-valuemin', 'aria-valuemax', 'aria-valuenow']) {
+                    if (node.hasAttribute(key)) attributes.push(` ${key}="${key === 'aria-valuemin' ? 0 : key === 'aria-valuemax' ? 100 : 50}"`);
+                }
+                const styles = ['width', 'height', 'max-width', 'aspect-ratio', 'background-color', 'grid-template-columns', 'gap', '--grid-item-column']
+                    .flatMap(key => {
+                        const value = node.style?.getPropertyValue(key).trim() || '';
+                        return /^(?:[\d.]+(?:px|%|rem)?|[\d.]+\s*\/\s*[\d.]+|#[\da-f]{3,8}|rgba?\([\d.,%\s]+\)|var\(--color-surface-tertiary\)|repeat\(\d+,\s*minmax\(0(?:px)?,\s*1fr\)\)|span \d+)$/i.test(value)
+                            ? [`${key}:${value}`] : [];
+                    });
+                if (styles.length) attributes.push(` style="${styles.join(';')}"`);
+                const opening = `<${tag}${attributes.join('')}>`;
+                if (['br', 'hr', 'img', 'input', 'source'].includes(tag)) return opening;
+                const children = [];
+                for (const child of node.childNodes) {
+                    children.push(describe(child, depth + 1));
+                    if (remaining <= 0) break;
+                }
+                return `${opening}${children.join('')}</${tag}>`;
+            };
+            return describe(root, 0);
+        }
+
+        function redactWidgetOutput(output, format) {
+            const content = output.replace(/(?:https?|blob|data|mailto|sandbox):[^\s<>"')]+/gi, '[redacted-url]');
+            if (format === 'markdown') return redactWidgetText(content.slice(0, 12000));
+            // Preserve the export's HTML structure in a text preview. All text
+            // and attribute values are masked except the exporter's layout classes.
+            const tag = /<\/?[a-z][\w-]*(?:\s+[^<>]*)?\s*\/?>/gi;
+            let last = 0;
+            let redacted = '';
+            for (const match of content.slice(0, 12000).matchAll(tag)) {
+                const name = /^<\/?([a-z][\w-]*)/i.exec(match[0])[1];
+                const safeTag = /^(?:a|blockquote|br|caption|code|div|em|figure|figcaption|h[1-6]|hr|img|li|ol|p|pre|span|strong|table|tbody|td|th|thead|tr|ul|sup|sub)$/.test(name) ? name : 'element';
+                const classes = / class="([^"]*)"/.exec(match[0])?.[1].split(' ').filter(value =>
+                    /^(?:widget-(?:chart|chart-bars|grid|grid-item|grid-full)|exported-media|media-placeholder)$/.test(value));
+                const styles = / style="([^"]*)"/.exec(match[0])?.[1].split(';').filter(value =>
+                    /^(?:width:\d+(?:\.\d+)?(?:%|px)|background:(?:#[\da-f]{6}|rgb\(\d{1,3}, \d{1,3}, \d{1,3}\))|--widget-columns:[1-6])$/i.test(value));
+                redacted += redactWidgetText(content.slice(last, match.index));
+                redacted += `<${match[0].startsWith('</') ? '/' : ''}${safeTag}${classes?.length ? ` class="${classes.join(' ')}"` : ''}` +
+                    `${styles?.length ? ` style="${styles.join(';')}"` : ''}>`;
+                last = match.index + match[0].length;
+            }
+            return redacted + redactWidgetText(content.slice(last, 12000));
+        }
+
+        function unredactedWidgetMarkup(root) {
+            const clone = root.cloneNode(true);
+            const controls = 'input, textarea, option';
+            const originals = [root, ...queryAll(root, controls)];
+            const copies = [clone, ...queryAll(clone, controls)];
+            originals.forEach((element, index) => {
+                const copy = copies[index];
+                if (matches(element, 'input[type="checkbox"], input[type="radio"]')) {
+                    copy.toggleAttribute('checked', element.checked);
+                } else if (matches(element, 'input:not([type="file"]):not([type="password"])')) {
+                    copy.setAttribute('value', element.value);
+                } else if (matches(element, 'textarea')) {
+                    copy.textContent = element.value;
+                } else if (matches(element, 'option')) {
+                    copy.toggleAttribute('selected', element.selected);
+                }
+            });
+            return clone.outerHTML;
+        }
+
+        function captureWidgetDebug(state, messageElement, provider, key, id, refresh = false) {
+            const entries = state.widgetDebugEntries;
+            if (!entries || identifySender(messageElement, 1, provider).sender === 'You') return;
+            const redacted = state.redactWidgetDebug !== false;
+            const previous = entries.get(key);
+            if (previous && !refresh) return;
+            const scope = messageScope(messageElement, provider);
+            if (!matches(scope, WIDGET_DEBUG_SELECTOR) && !scope.querySelector(WIDGET_DEBUG_SELECTOR)) return;
+            const elements = [scope, ...queryAll(scope, WIDGET_DEBUG_SELECTOR)].filter(node =>
+                matches(node, WIDGET_DEBUG_SELECTOR) && !node.closest('[hidden], [aria-hidden="true"]'));
+            const candidates = new Set(elements.filter(node =>
+                matches(node, INTERFACE_ROOT_SELECTOR) || !WIDGET_COMPONENT_NAMES.test(node.getAttribute('data-d-component')) ||
+                /^(?:slider|input|button|pressable|svg)$/.test(node.getAttribute('data-d-component'))));
+            const widgets = new Map();
+            const number = previous?.number ?? entries.size + 1;
+            for (const node of candidates) {
+                let parent = node.parentElement;
+                while (parent && scope.contains(parent) && !candidates.has(parent)) parent = parent.parentElement;
+                if (candidates.has(parent)) continue;
+                const components = new Set([node, ...queryAll(node, WIDGET_DEBUG_SELECTOR)].filter(child => !child.closest('[hidden], [aria-hidden="true"]'))
+                    .map(child => child.getAttribute('data-d-component'))
+                    .map(name => redacted && !WIDGET_COMPONENT_NAMES.test(name) ? 'unknown' : name));
+                const prefix = `debug-${number}-${widgets.size + 1}`;
+                const markup = redacted ? widgetReproMarkup(node, prefix, true) : unredactedWidgetMarkup(node);
+                widgets.set(node, { components: [...components], markup, rules: new Set() });
+            }
+            if (widgets.size) entries.set(key, { id, widgets, number });
+        }
+
+        function attachWidgetDebug(conversation, format, { widgetDebugEntries: entries, redactWidgetDebug }, storedEntries = [], exportedEntries) {
+            if (!entries) return;
+            conversation.widgetDebugRedacted = redactWidgetDebug !== false;
+            const outputFor = output => conversation.widgetDebugRedacted ? redactWidgetOutput(output, format) : output;
+            const idOf = entry => String(entry.message.id || entry.nodeId);
+            const stored = new Map(storedEntries.map((entry, index) => [idOf(entry), { entry, index }]));
+            const exported = new Map(Array.from(exportedEntries || [], ([message, entry]) => [idOf(entry), message]));
+            const exportedMessages = new Set(conversation.messages);
+            conversation.widgetDebug = [...entries.values()].map(({ id, message, widgets }) => {
+                const record = stored.get(id);
+                const displayed = exported.get(id) || (exportedMessages.has(message) ? message : null);
+                const source = record ? payloadContentText(record.entry.message.content) : '';
+                const parsed = mayHoldDilSource(source) ? parseDil(source) : null;
+                return {
+                    branchPosition: record ? record.index + 1 : undefined,
+                    messageNumber: displayed ? displayed.index + 1 : undefined,
+                    source: parsed?.evidence ? (conversation.widgetDebugRedacted ? widgetReproSource(parsed.nodes) : source) : '',
+                    turnOutput: displayed ? outputFor(displayed.content) : undefined,
+                    widgets: [...widgets.values()].map(({ components, markup, content, rules }) => {
+                        if (components.includes('grid') && content?.includes('class="widget-grid"')) rules.add('Grid layout');
+                        if (components.includes('carousel') && content?.includes('class="widget-grid-item')) rules.add('Carousel slides as cards');
+                        return { components, markup, rules: [...rules],
+                            output: displayed && message && content !== undefined ? outputFor(content) : undefined };
+                    })
+                };
+            }).sort((a, b) => (a.branchPosition ?? a.messageNumber ?? Infinity) - (b.branchPosition ?? b.messageNumber ?? Infinity));
+        }
+
+        function widgetReproSource(nodes) {
+            let remaining = 1200;
+            const describe = node => {
+                if (--remaining < 0) return '<!-- fixture limit reached -->';
+                if (!node.name) return redactWidgetText(typeof node === 'string' ? node : node.raw || '').slice(0, 500);
+                const attributes = [...node.attributes].filter(([key]) =>
+                    /^(?:direction|align|justify|size|variant|label|title|href|src|alt|value|width|height|gap|columns)$/.test(key))
+                    .map(([key, value]) => ` ${key}="${sanitizeHtml(redactWidgetText(value).slice(0, 200))}"`).join('');
+                return `<${node.name}${attributes}>${sequence(node.children)}</${node.name}>`;
+            };
+            const sequence = children => {
+                const result = [];
+                for (const child of children) {
+                    result.push(describe(child));
+                    if (remaining <= 0) break;
+                }
+                return result.join('');
+            };
+            return sequence(nodes);
+        }
+
+        function widgetDiagnosticTrace(error) {
+            const name = /^(?:Error|TypeError|RangeError|ReferenceError|SyntaxError|InvalidStateError|SecurityError)$/.test(error?.name)
+                ? error.name : 'Error';
+            const frames = String(error?.stack || '').split('\n').flatMap(line => {
+                const frame = /(?:\bat\s+|^)([\w$.<>]+)[ (@].*?:(\d+):(\d+)\)?$/.exec(line.trim());
+                return frame ? [`${frame[1]}:${frame[2]}:${frame[3]}`] : [];
+            }).slice(0, 6);
+            return [name, ...frames].join(' → ');
+        }
+
+        function captureMessage(state, messageElement, provider, format, interfaceId) {
             const key = messageKey(messageElement, provider, state.container);
             if (state.seen.has(key)) return true;
             const contentRoot = selectContentRoot(messageElement, provider);
+            const messageId = providerMessageId(messageElement, provider);
+            const index = state.messages.length;
+            const sender = identifySender(messageElement, index, provider);
+            const details = interfaceId ? {} : null;
+            if (details && !hasRenderedInterface(contentRoot)) return false;
+            if (state.widgetDebugEntries?.has(key)) captureWidgetDebug(state, messageElement, provider, key, interfaceId, true);
+            const debugTurn = state.widgetDebugEntries?.get(key);
+            const pageImages = state.pageImages && !interfaceId ? new Set() : null;
+            const imageTurn = state.imageBudget.deferred ? {
+                root: contentRoot, turn: messageElement, key, provider, scroller: state.container, sender,
+                turnIds: interfaceId ? [interfaceId] : [...new Set(providerIds(messageId))]
+            } : undefined;
             const content = serializeMessageContent(contentRoot, format, {
-                stripMessageMetadata: true, imageBudget: state.imageBudget
+                stripMessageMetadata: true, imageBudget: state.imageBudget, details, debugWidgets: debugTurn?.widgets, pageImages, imageTurn
             });
             // Empty mounted turns stay eligible for a later capture.
             if (!normalizeWhitespace(content)) return false;
             state.seen.add(key);
 
-            const index = state.messages.length;
-            const sender = identifySender(messageElement, index, provider);
             const timestamp = extractMessageTimestamp(messageElement, provider);
-            const messageId = providerMessageId(messageElement, provider);
             const message = {
                 sender: sender.sender,
                 senderType: sender.sender === 'You' ? 'user' : 'assistant',
@@ -1621,8 +2720,16 @@
                 order: conversationOffset(messageElement, state.container, provider)
             };
             if (messageId) message.providerMessageId = messageId;
+            if (pageImages?.size && messageId) {
+                const images = [...pageImages].filter(image => content.includes(image));
+                if (images.length) state.pageImages.set(message, { content: images.join('\n\n') });
+            }
+            if (details) {
+                state.renderedInterfaces.set(interfaceId, { message, ...details });
+            }
             if (timestamp) Object.assign(message, timestamp);
             state.messages.push(message);
+            if (debugTurn) debugTurn.message = message;
             state.lines = (state.lines || 0) + String(content).split('\n').length;
             return true;
         }
@@ -1794,11 +2901,13 @@
         // description of the feature (openui.com, 2026-10-08) and is unverified
         // against a live payload, so any `model_dil*` key is read, and a reply
         // without a fallback is converted from its source (renderDilSource).
+        const DIL_METADATA_KEY = /^model_dil(?:_v\d+)?$/;
+
         function dilFallbackMarkdown(message) {
             const metadata = message?.metadata;
             if (!metadata || typeof metadata !== 'object') return '';
             for (const key of Object.keys(metadata)) {
-                if (!/^model_dil(?:_v\d+)?$/.test(key)) continue;
+                if (!DIL_METADATA_KEY.test(key)) continue;
                 const dil = metadata[key];
                 const fallback = dil && typeof dil === 'object' ? (dil.fallbackMarkdown ?? dil.fallback_markdown) : null;
                 if (typeof fallback === 'string' && fallback.trim()) return fallback;
@@ -2295,6 +3404,23 @@
             return false;
         }
 
+        function isPayloadInterfaceReply(message) {
+            if (Object.entries(message.metadata || {}).some(([key, value]) => DIL_METADATA_KEY.test(key) && value)) return true;
+            const source = payloadContentText(message.content);
+            return mayHoldDilSource(source) && parseDil(source).evidence;
+        }
+
+        function mergeRenderedInterface(storedContent, snapshot) {
+            const references = renderReferences(snapshot.citations, 'markdown');
+            const live = references && snapshot.message.content.endsWith(references)
+                ? snapshot.message.content.slice(0, -references.length) : snapshot.message.content;
+            const stored = storedContent.trim();
+            // The rendered DOM does not establish which parts of the stored reply
+            // it covers. Keep the stored text as a whole when it adds content.
+            if (!stored || live.trim() === stored) return live;
+            return `${closeOpenFence(live)}\n\n**Stored reply (may include initial widget values)**\n\n${stored}`;
+        }
+
         // The entry point: a payload part in, readable Markdown out. A part with no
         // interface source outside code — every ordinary reply — is returned
         // exactly as it arrived.
@@ -2611,15 +3737,18 @@
         // is structural: one user turn may have many assistant records, but only
         // the last eligible assistant record before the next user turn is the
         // visible response.
-        function mainPayloadMessages(entries, media = false) {
+        function mainPayloadMessages(entries, media = false, renderedInterfaces = null) {
             const eligible = entries.filter(entry => isMainPayloadMessage(entry, media));
-            return eligible.filter((entry, index) => {
+            const selected = eligible.filter((entry, index) => {
                 // A completed report or an image is content, not a progress
                 // update, even when the assistant follows it with more text.
                 if (isAsyncPayloadResult(entry.message) || (media && isToolMediaMessage(entry.message))) return true;
                 if (payloadMessageRole(entry.message, media) !== 'assistant') return true;
                 return payloadMessageRole(eligible[index + 1]?.message, media) !== 'assistant';
             });
+            if (!renderedInterfaces?.size) return selected;
+            const main = new Set(selected);
+            return entries.filter(entry => main.has(entry) || renderedInterfaces.has(String(entry.message.id || entry.nodeId)));
         }
 
         // What a page sweep can match by id: the main messages, plus each visible
@@ -3220,9 +4349,9 @@
             const contentType = String(response.headers?.get?.('content-type') || '');
             if (/application\/json/i.test(contentType)) return readJsonBody(response);
             const declaredSize = Number(response.headers?.get?.('content-length') || 0);
-            if (declaredSize > maxBytes) {
+            if (maxBytes <= 0 || declaredSize > maxBytes) {
                 await response.body?.cancel?.();
-                return null;
+                return IMAGE_BODY_TOO_LARGE;
             }
 
             // Count bytes as they arrive; checking only after arrayBuffer() allowed
@@ -3238,7 +4367,7 @@
                         size += value.byteLength;
                         if (size > maxBytes) {
                             await reader.cancel();
-                            return null;
+                            return IMAGE_BODY_TOO_LARGE;
                         }
                         chunks.push(value);
                     }
@@ -3254,46 +4383,110 @@
                 }
             }
             const bytes = new Uint8Array(await response.arrayBuffer());
-            return bytes.byteLength <= maxBytes ? bytes : null;
+            return bytes.byteLength <= maxBytes ? bytes : IMAGE_BODY_TOO_LARGE;
         }
 
-        async function fetchEmbeddedImage(doc, descriptor, options) {
-            if (!descriptor.fileId) return null;
-            let timeout = attachmentRequestTimeout(doc, options);
-            if (timeout <= 0) return null;
-            const maxBytes = options.maxEmbeddedImageBytes ?? MAX_EMBEDDED_IMAGE_BYTES;
-            const endpoint = `/backend-api/files/download/${encodeURIComponent(descriptor.fileId)}?inline=true`;
-            // The same private API behind the same session: without the bearer
-            // token this hands back the signed-out shape rather than the file.
-            let response = await fetchWithTimeout(doc, endpoint, {
-                headers: chatGptAuthHeaders(options.chatGptAuth)
-            }, timeout, response => readImageBody(response, maxBytes));
-            if (!response?.ok) return null;
+        function storedImageRequestFailure(response) {
+            if (response?.ok) return '';
+            return Number.isInteger(response?.status) && response.status >= 100 && response.status <= 599
+                ? `ChatGPT returned HTTP ${response.status} for the stored image.`
+                : 'The stored image request timed out or failed to complete.';
+        }
 
-            let contentType = String(response.headers?.get?.('content-type') || '');
-            if (/application\/json/i.test(contentType)) {
+        async function fetchPayloadImage(doc, descriptor, options) {
+            if (!descriptor.fileId) return { reason: 'The stored image record did not include a file ID.' };
+            const timeout = attachmentRequestTimeout(doc, options);
+            const timeLimitReason = 'The time limit for stored image downloads was reached.';
+            if (timeout <= 0) return { reason: timeLimitReason };
+            const budget = options.imageBudget;
+            const maxBytes = Math.min(budget.perImage, budget.remaining);
+            const sizeReason = budget.remaining < budget.perImage
+                ? 'The image exceeded the remaining space in the export’s image byte budget.'
+                : 'The image exceeded the per-image byte limit.';
+            // The metadata response can supply an image link even with no room
+            // left for bytes. Cancel any direct image body that exceeds the limit.
+            const request = (url, requestTimeout) => fetchWithTimeout(doc, url, {
+                headers: chatGptAuthHeaders(options.chatGptAuth)
+            }, requestTimeout, response => readImageBody(response, maxBytes));
+            const endpoint = `/backend-api/files/download/${encodeURIComponent(descriptor.fileId)}?inline=true`;
+            let response = await request(endpoint, timeout);
+            const failure = storedImageRequestFailure(response);
+            if (failure) return { reason: failure };
+
+            let source;
+            if (/application\/json/i.test(response.headers?.get?.('content-type') || '')) {
                 const metadata = response.body;
                 // This endpoint reports failure as HTTP 200 with an error envelope,
                 // so response.ok says nothing about whether a file came back.
-                if (metadata?.status === 'error') return null;
+                if (metadata?.status === 'error') return { reason: 'ChatGPT returned an error for the stored image.' };
                 const downloadUrl = metadata?.download_url || metadata?.downloadUrl || metadata?.url;
-                if (!downloadUrl || !isSafeRemoteImageSource(downloadUrl) || new URL(downloadUrl).protocol !== 'https:') return null;
+                const url = typeof downloadUrl === 'string' && isSafeRemoteImageSource(downloadUrl) ? new URL(downloadUrl) : null;
+                if (url?.protocol !== 'https:' || url.username || url.password) {
+                    return { reason: 'ChatGPT did not return a usable HTTPS download URL for the stored image.' };
+                }
+                source = { sourceUrl: downloadUrl, external: true };
+                if (maxBytes <= 0) return { ...source, reason: sizeReason };
+                const downloadTimeout = attachmentRequestTimeout(doc, options);
+                if (downloadTimeout <= 0) return { ...source, reason: timeLimitReason };
 
                 // The link points at a signed CDN URL. Sending the bearer token
                 // there would hand the reader's ChatGPT credentials to a
                 // third-party host, so only a same-origin hop stays authenticated.
-                const sameOrigin = isSameOrigin(doc, downloadUrl);
-                timeout = attachmentRequestTimeout(doc, options);
-                if (timeout <= 0) return null;
-                response = await fetchWithTimeout(doc, downloadUrl, sameOrigin
-                    ? { credentials: 'include', headers: chatGptAuthHeaders(options.chatGptAuth) }
-                    : { credentials: 'omit', redirect: 'follow' }, timeout, response => readImageBody(response, maxBytes));
-                if (!response?.ok) return null;
-                contentType = String(response.headers?.get?.('content-type') || '');
+                if (!isSameOrigin(doc, downloadUrl)) {
+                    const { embedded, blocked, tooLarge } = await readPortableImage(doc, downloadUrl, budget, downloadTimeout, maxBytes, descriptor.mimeType);
+                    return embedded || { ...source, blocked, reason: tooLarge ? sizeReason :
+                        'The cross-origin image bytes could not be read; the original CDN URL was kept.' };
+                }
+                response = await request(downloadUrl, downloadTimeout);
+                const downloadFailure = storedImageRequestFailure(response);
+                if (downloadFailure) return { reason: downloadFailure };
             }
+            if (response.body === IMAGE_BODY_TOO_LARGE) return { ...source, reason: sizeReason };
+            return encodeDownloadedImage(response, doc, maxBytes, descriptor.mimeType) ||
+                { reason: 'The stored image response contained no usable raster image bytes.' };
+        }
 
+        async function readPayloadImage(doc, descriptor, options) {
+            const budget = options.imageBudget;
+            const diagnostic = observeImage(budget);
+            const image = await fetchPayloadImage(doc, descriptor, options);
+            if (image.dataUrl) {
+                budget.remaining -= image.size;
+                finishImageReport(budget, diagnostic, 'embedded', 'Image bytes retrieved from ChatGPT and embedded.');
+            } else if (image.external) {
+                if (image.blocked) recordImageOutcome(budget, 'cdnReadFailures');
+                finishImageReport(budget, diagnostic, 'sourceLinks', image.reason);
+            } else {
+                recordImageOutcome(budget, 'loadFailures');
+                finishImageReport(budget, diagnostic, 'unavailable', image.reason);
+                return null;
+            }
+            return image;
+        }
+
+        async function readPortableImage(doc, url, budget, timeout, maxBytes, fallbackType) {
+            if (timeout <= 0) return {};
+            const cdnPath = inlineImageCdnPath(url);
+            // The inline CDN serves whole families of images with the same
+            // response policy. Stop repeating a failed browser read in that
+            // family. The original source stays available as an image link.
+            if (cdnPath && budget?.unreadableCdnPaths.has(cdnPath)) return { blocked: true };
+            const response = await fetchWithTimeout(doc, url,
+                { credentials: 'omit', redirect: fallbackType && !cdnPath ? 'follow' : 'error' },
+                timeout, result => readImageBody(result, maxBytes));
+            if (!response && cdnPath) {
+                budget?.unreadableCdnPaths.add(cdnPath);
+                return { blocked: true };
+            }
+            return { embedded: encodeDownloadedImage(response, doc, maxBytes, fallbackType),
+                tooLarge: response?.body === IMAGE_BODY_TOO_LARGE };
+        }
+
+        function encodeDownloadedImage(response, doc, maxBytes, fallbackType) {
+            if (!response?.ok) return null;
+            const contentType = String(response.headers?.get?.('content-type') || '');
             const mimeType = contentType && !/^application\/octet-stream(?:;|$)/i.test(contentType)
-                ? imageMimeType(contentType) : imageMimeType(descriptor.mimeType);
+                ? imageMimeType(contentType) : imageMimeType(fallbackType);
             if (!mimeType) return null;
             const declaredSize = Number(response.headers?.get?.('content-length') || 0);
             if (declaredSize > maxBytes) return null;
@@ -3305,51 +4498,292 @@
             return dataUrl ? { dataUrl, size: bytes.byteLength } : null;
         }
 
-        // Embeds the images a sweep deferred (see mediaSource): the blob's own
-        // bytes, then a canvas drawing, then a labelled placeholder. Only tokens
-        // that reached the export are read, so dropped media spends no budget.
-        async function resolveDeferredMedia(messages, budget, doc, format, onImage) {
+        async function rasterizePendingSvg(doc, url, budget, until) {
+            // A lazy carousel image may still be off screen after the sweep.
+            // A detached eager image decodes in image mode without mounting SVG.
+            const image = doc.createElement('img');
+            const win = getWindow(doc);
+            image.src = url;
+            const decoded = await waitForImageDecode(image, win, Math.min(METADATA_FETCH_TIMEOUT, until - now(win)));
+            return decoded ? retryImageRasterization(image, budget, win, until, directMediaSource(image)) : '';
+        }
+
+        async function waitForImageDecode(image, win, timeout) {
+            if (typeof image?.decode !== 'function' || timeout <= 0) {
+                return Boolean(image?.complete && image?.naturalWidth > 0);
+            }
+            let timer;
+            let decoded = false;
+            try {
+                await Promise.race([
+                    Promise.resolve().then(() => image.decode()).then(() => { decoded = true; }).catch(() => {}),
+                    new Promise(resolve => { timer = win.setTimeout(resolve, timeout); })
+                ]);
+            } finally {
+                win.clearTimeout(timer);
+            }
+            return decoded || Boolean(image.complete && image.naturalWidth > 0);
+        }
+
+        async function retryImageRasterization(image, budget, win, until, url) {
+            const attempts = budget.rasterizationAttempts;
+            const delayMs = budget.rasterizationRetryDelayMs;
+            for (let attempt = 0; attempt < attempts; attempt++) {
+                if (now(win) >= until || directMediaSource(image) !== url) break;
+                const status = {};
+                const dataUrl = canvasDataUrl(image, budget, status);
+                if (dataUrl || status.tainted || attempt === attempts - 1) return dataUrl;
+                const remaining = until - now(win);
+                if (remaining <= 0) break;
+                if (delayMs > 0) await new Promise(resolve => win.setTimeout(resolve, Math.min(delayMs, remaining)));
+            }
+            return '';
+        }
+
+        function imageSlot(element, root) {
+            const path = [];
+            for (let node = element; node && node !== root; node = node.parentElement) {
+                if (!node.parentElement) return null;
+                path.push([Array.from(node.parentElement.children).indexOf(node), node.localName]);
+            }
+            const slot = { path: path.reverse(), alt: element.getAttribute('alt'), label: element.getAttribute('aria-label') };
+            slot.uniqueLabel = Boolean(normalizeWhitespace(slot.alt) || normalizeWhitespace(slot.label)) &&
+                queryAll(root, 'img').filter(image => hasImageSlotLabel(image, slot)).length === 1;
+            return slot;
+        }
+
+        function hasImageSlotLabel(element, slot) {
+            return element.getAttribute('alt') === slot.alt && element.getAttribute('aria-label') === slot.label;
+        }
+
+        function imageInSlot(root, slot) {
+            if (!slot) return null;
+            let element = root;
+            for (const [index, tag] of slot.path) {
+                element = element.children[index];
+                if (element?.localName !== tag) {
+                    element = null;
+                    break;
+                }
+            }
+            if (element?.localName === 'img' && hasImageSlotLabel(element, slot)) return element;
+            if (!slot.uniqueLabel) return null;
+            const candidates = queryAll(root, 'img').filter(image => hasImageSlotLabel(image, slot));
+            return candidates.length === 1 ? candidates[0] : null;
+        }
+
+        function scrollerViewportTop(scroller) {
+            const doc = scroller.ownerDocument;
+            return scroller === doc.scrollingElement || scroller === doc.documentElement
+                ? 0 : scroller.getBoundingClientRect().top + scroller.clientTop;
+        }
+
+        function imageScrollPosition(element, scroller) {
+            if (!scroller.contains(element)) return undefined;
+            let box = element;
+            while (box !== scroller && !box.getClientRects().length) box = box.parentElement;
+            if (box === scroller) return undefined;
+            const { top, bottom } = scrollRange(scroller);
+            const offset = box.getBoundingClientRect().top - scrollerViewportTop(scroller);
+            return Math.max(top, Math.min(bottom, scroller.scrollTop + offset - scroller.clientHeight / 3));
+        }
+
+        function imageStillInTurn({ element, root, turn, key, mountedKey, provider, scroller }) {
+            return element.isConnected && root?.contains(element) && messageKey(turn, provider, scroller) === (mountedKey ?? key);
+        }
+
+        function rebindPendingImages(budget, candidates, provider, scroller, revisiting = false) {
+            const needsBinding = [...budget.pendingImageSources].filter(item => item.slot && item.turnIds.length && !imageStillInTurn(item));
+            if (!needsBinding.length || !candidates.length) return;
+            const turns = candidates.map(turn => ({ turn, ids: providerIds(providerMessageId(turn, provider)) }));
+            for (const item of needsBinding) {
+                const matching = turns.filter(({ turn, ids }) => {
+                    if (!item.turnIds.every(id => ids.includes(id))) return false;
+                    const sender = identifySender(turn, 1, provider);
+                    return !sender.reliable || !item.sender.reliable || sender.sender === item.sender.sender;
+                });
+                if (matching.length !== 1) continue;
+                const { turn } = matching[0];
+                if (revisiting) item.revisitTurnReached = true;
+                const root = selectContentRoot(turn, provider);
+                const element = imageInSlot(root, item.slot);
+                if (!element) continue;
+                Object.assign(item, { turn, root, element, scroller, mountedKey: messageKey(turn, provider, scroller) });
+                if (scroller) item.position = imageScrollPosition(element, scroller) ?? item.position;
+            }
+        }
+
+        function refreshPendingImageSources(budget) {
+            for (const item of budget.pendingImageSources) {
+                if (!imageStillInTurn(item)) continue;
+                const source = directMediaSource(item.element);
+                if (!source) continue;
+                item.url = source;
+                item.pendingSvg = source.length <= MAX_WIDGET_SVG_LENGTH && WIDGET_SVG_PREFIX.test(source);
+                item.lateSource = true;
+                budget.pendingImageSources.delete(item);
+            }
+        }
+
+        async function waitForPendingImageSources(budget, scroller, wait, timeout) {
+            refreshPendingImageSources(budget);
+            if (timeout <= 0 || !budget.pendingImageSources.size) return;
+            const viewportTop = scroller ? scrollerViewportTop(scroller) : 0;
+            const visible = [...budget.pendingImageSources].filter(item => {
+                if (item.waited || !imageStillInTurn(item)) return false;
+                if (!scroller) return true;
+                const { element } = item;
+                if (!scroller.contains(element) || !element.getClientRects().length) return false;
+                const bounds = element.getBoundingClientRect();
+                return bounds.bottom >= viewportTop && bounds.top < viewportTop + scroller.clientHeight;
+            });
+            if (!visible.length) return;
+            visible.forEach(item => { item.waited = true; });
+            // Wait together for this viewport's images. A placeholder that never
+            // gets a source must not stall every subsequent scroll step.
+            await wait(Math.min(IMAGE_SOURCE_WAIT, timeout));
+            refreshPendingImageSources(budget);
+        }
+
+        async function revisitPendingImageSources(budget, scroller, provider, selector, wait, deadline, remainingSteps) {
+            refreshPendingImageSources(budget);
+            const doc = scroller.ownerDocument;
+            const win = getWindow(doc);
+            const pending = [...budget.pendingImageSources].sort((a, b) => Number(Boolean(a.waited)) - Number(Boolean(b.waited)));
+            const positionOf = item => (imageStillInTurn(item) ? imageScrollPosition(item.element, scroller) : undefined) ?? item.position;
+            const retryDeadline = Math.min(deadline, now(win) + IMAGE_SOURCE_RETRY_DURATION);
+            const stopLimit = Math.min(IMAGE_SOURCE_RETRY_STOPS, remainingSteps);
+            const visitedPositions = new Map();
+            let stops = 0;
+            // Hydrated turns can change the height between an image and the scroll
+            // edge. Try each recorded position first, then probe nearby viewports
+            // for unresolved turns without sweeping the whole transcript again.
+            probes: for (const offset of [0, -0.75, 0.75, -1.5, 1.5]) {
+                const attempted = new Set();
+                for (const item of pending) {
+                    if (stops >= stopLimit || now(win) >= retryDeadline || !scroller.isConnected) break probes;
+                    if (item.url || attempted.has(item) || (offset && item.revisitMatched)) continue;
+                    const position = positionOf(item);
+                    if (position === undefined) continue;
+                    const range = scrollRange(scroller);
+                    const target = Math.round(Math.max(range.top, Math.min(range.bottom, position + offset * scroller.clientHeight)));
+                    const group = pending.filter(candidate => !candidate.url && !attempted.has(candidate) &&
+                        candidate.key === item.key && !visitedPositions.get(candidate)?.has(target) &&
+                        Math.abs(positionOf(candidate) - position) < scroller.clientHeight / 2);
+                    if (!group.length) continue;
+                    scroller.scrollTop = target;
+                    const until = Math.min(retryDeadline, now(win) + IMAGE_SOURCE_RETRY_WAIT);
+                    for (const candidate of group) {
+                        if (!visitedPositions.has(candidate)) visitedPositions.set(candidate, new Set());
+                        visitedPositions.get(candidate).add(target);
+                        attempted.add(candidate);
+                        candidate.revisitAttempted = true;
+                    }
+                    stops++;
+                    while (now(win) < until && group.some(candidate => !candidate.url)) {
+                        rebindPendingImages(budget, findMessageCandidates(doc, selector), provider, scroller, true);
+                        for (const candidate of group) {
+                            if (imageStillInTurn(candidate)) candidate.revisitMatched = true;
+                        }
+                        refreshPendingImageSources(budget);
+                        if (group.some(candidate => !candidate.url)) await wait(Math.max(0, Math.min(50, until - now(win))));
+                    }
+                }
+            }
+            budget.imageReport.imageRevisitStops = stops;
+            budget.imageReport.imageSourcesRecoveredOnRevisit = pending.filter(item => item.url).length;
+        }
+
+        // Prefer original image bytes. When they cannot be read, wait for the
+        // browser to decode the image before retrying canvas capture.
+        async function resolveDeferredMedia(messages, budget, doc, format, onImage, debugEntries) {
             const deferred = budget?.deferred;
             if (!deferred || deferred.size === 0) return;
             budget.deferred = null;
             const win = getWindow(doc);
-            const until = now(win) + PAGE_MEDIA_MAX_DURATION;
-            const tokens = Array.from(deferred.keys()).filter(token => messages.some(message => String(message.content).includes(token)));
-            const resolved = new Map();
-            for (const [index, token] of tokens.entries()) {
-                const { url, element } = deferred.get(token);
-                const maxBytes = Math.min(budget.perImage, budget.remaining);
-                let dataUrl = '';
-                if (maxBytes > 0) {
-                    const timeout = Math.min(METADATA_FETCH_TIMEOUT, until - now(win));
-                    const response = timeout > 0 ? await fetchWithTimeout(doc, url, { credentials: 'omit' }, timeout,
-                        response => readImageBody(response, maxBytes)) : null;
-                    const mimeType = imageMimeType(response?.headers?.get?.('content-type'));
-                    if (response?.ok && mimeType && response.body instanceof Uint8Array && response.body.byteLength > 0) {
-                        dataUrl = bytesToDataUrl(response.body, mimeType, doc);
-                    }
-                    if (!dataUrl) dataUrl = canvasDataUrl(element, budget);
+            const fragments = debugEntries ? [...debugEntries.values()].filter(turn => turn.message)
+                .flatMap(turn => [...turn.widgets.values()].filter(widget => widget.content !== undefined)) : [];
+            const allMessages = [...messages, ...fragments];
+            const mediaMarker = new RegExp(`${MARKER_PREFIX}MEDIA_\\d+__`, 'g');
+            const usedTokens = new Set(allMessages.flatMap(message => String(message.content).match(mediaMarker) || []));
+            const tokens = [...deferred.keys()].filter(token => usedTokens.has(token));
+            const until = now(win) + Math.max(PAGE_MEDIA_MAX_DURATION,
+                Math.min(ATTACHMENT_MAX_DURATION, tokens.length * ATTACHMENT_TIME_PER_IMAGE));
+            for (const [token, item] of deferred) {
+                if (!usedTokens.has(token)) {
+                    finishImageReport(budget, item.diagnostic, 'notExported', 'Image was detected but did not appear in exported content.', item.element);
                 }
-                if (dataUrl) budget.remaining -= embeddedImageSize(dataUrl);
-                resolved.set(token, dataUrl);
+            }
+            const resolved = new Map();
+            const embeddedByUrl = new Map();
+            for (const [index, token] of tokens.entries()) {
+                const { url, element, pendingSvg, diagnostic, lateSource, waited, revisitMatched, revisitTurnReached, revisitAttempted } = deferred.get(token);
+                const maxBytes = Math.min(budget.perImage, budget.remaining);
+                const remote = isSafeRemoteImageSource(url);
+                const cachedData = embeddedByUrl.get(url);
+                let dataUrl = cachedData || (isSafeEmbeddedImageSource(url, maxBytes) ? url : '');
+                let decoded = false;
+                let blocked = false;
+                if (lateSource) recordImageOutcome(budget, 'lateSources');
+                if (!dataUrl && maxBytes > 0 && (remote || isPageBlob(url, element))) {
+                    const timeout = Math.min(METADATA_FETCH_TIMEOUT, until - now(win));
+                    const result = await readPortableImage(doc, url, budget, timeout, maxBytes);
+                    dataUrl = result.embedded?.dataUrl || '';
+                    blocked = result.blocked;
+                    if (!dataUrl && directMediaSource(element) === url) {
+                        decoded = await waitForImageDecode(element, win, Math.min(METADATA_FETCH_TIMEOUT, until - now(win)));
+                        if (decoded) dataUrl = await retryImageRasterization(element, budget, win, until, url);
+                    }
+                } else if (!dataUrl && maxBytes > 0 && pendingSvg) {
+                    dataUrl = await rasterizePendingSvg(doc, url, budget, until);
+                }
+                let source = dataUrl;
+                if (dataUrl) {
+                    if (!cachedData) {
+                        budget.remaining -= embeddedImageSize(dataUrl);
+                        embeddedByUrl.set(url, dataUrl);
+                    }
+                    finishImageReport(budget, diagnostic, 'embedded', 'Image bytes embedded after deferred capture.');
+                } else if (remote) {
+                    // The page can display this URL without exposing its bytes to
+                    // fetch. Keep it as an image link when CORS or canvas taint
+                    // prevents an embedded copy.
+                    source = url;
+                    const reason = maxBytes <= 0 ? 'Image embedding byte budget was exhausted.' :
+                        now(win) >= until ? 'Image recovery reached its time limit.' :
+                        blocked ? 'The browser could not read bytes from the OpenAI inline image CDN.' :
+                        'Image download and canvas capture did not yield portable image bytes.';
+                    finishImageReport(budget, diagnostic, 'sourceLinks', reason, element);
+                    if (blocked) recordImageOutcome(budget, 'cdnReadFailures');
+                } else {
+                    const reason = url ? 'Deferred image capture failed and no safe source URL could be retained.' :
+                        revisitMatched ? 'The matching image still had no selected source after revisiting its turn.' :
+                        revisitTurnReached ? 'The turn remounted, but its image could not be matched to the capture.' :
+                        revisitAttempted ? 'The turn could not be found during the image retry.' :
+                        waited ? 'The image element still had no selected source after waiting.' :
+                            'The image element had no selected source when its turn was captured.';
+                    finishImageReport(budget, diagnostic, 'unavailable', reason, element);
+                }
+                if (!dataUrl && maxBytes > 0) recordImageOutcome(budget, decoded || pendingSvg ? 'captureFailures' : 'loadFailures');
+                resolved.set(token, source && (format === 'markdown' ? escapeMarkdownUrl(source) : sanitizeHtml(source)));
                 onImage?.(index + 1, tokens.length);
             }
-            messages.forEach(message => {
+            for (const message of allMessages) {
                 let content = String(message.content);
-                resolved.forEach((dataUrl, token) => {
-                    if (!content.includes(token)) return;
-                    if (dataUrl) {
-                        content = content.split(token).join(dataUrl);
-                        return;
+                for (const token of new Set(content.match(mediaMarker))) {
+                    const source = resolved.get(token);
+                    if (source) {
+                        content = content.split(token).join(source);
+                        continue;
                     }
                     const label = alt => alt && alt !== 'Image' ? `[Image: ${alt}]` : '[Image]';
                     content = format === 'markdown'
                         ? content.replace(new RegExp(`!\\[((?:\\\\.|[^\\]\\\\])*)\\]\\(${token}\\)`, 'g'), (match, alt) => label(alt))
                         : content.replace(new RegExp(`<img class="exported-media" src="${token}" alt="([^"]*)">`, 'g'),
                             (match, alt) => `<span class="media-placeholder">${label(alt)}</span>`);
-                });
+                }
                 message.content = content;
-            });
+            }
         }
 
         // Renders a payload message the DOM never showed us. Its parts are the
@@ -3358,11 +4792,13 @@
         function payloadMessageToExport(entry, assistantName, format, doc, options = {}) {
             const message = payloadRenderableMessage(entry.message);
             const isUser = payloadMessageRole(message) === 'user';
-            const source = payloadContentText(message.content);
+            const source = options.preferInterfaceSource
+                ? payloadContentText(entry.message.content)
+                : payloadContentText(message.content);
             // An interface reply with no stored fallback is converted from its
             // source (issue #47). A prompt is the reader's own text, and a Deep
             // Research report is a document; neither is ever rewritten.
-            const isInterfaceCandidate = !isUser && !fallbackMessages.has(message) &&
+            const isInterfaceCandidate = !isUser && (options.preferInterfaceSource || !fallbackMessages.has(message)) &&
                 entry.message?.author?.role === 'assistant' && !isAsyncPayloadResult(entry.message);
             const readable = isInterfaceCandidate ? renderDilSource(source) : source;
             const text = resolvePayloadCitations(readable, message, format);
@@ -3525,17 +4961,42 @@
             // Rendering from the record is the only way to see what ChatGPT
             // stores as tool replies — generated images and charts — so here
             // they are content.
-            const mainEntries = mainPayloadMessages(entries, true);
+            const mainEntries = mainPayloadMessages(entries, true, options.renderedInterfaces);
             if (mainEntries.length === 0) return null;
 
             const recaps = payloadReasoningRecaps(entries, true);
             const messages = [];
             const imageBudget = options.imageBudget;
-            const rendered = mainEntries.map(entry => ({
-                entry,
-                message: payloadMessageToExport(entry, provider.assistantName, format, doc, { allowEmpty: true }),
-                descriptors: payloadAttachmentDescriptors(payloadRenderableMessage(entry.message))
-            })).filter(item => item.message);
+            const rendered = mainEntries.map(entry => {
+                const id = String(entry.message.id || entry.nodeId);
+                const snapshot = options.renderedInterfaces?.get(id);
+                const interfaceMarked = options.interfaceIds?.has(id);
+                const source = payloadContentText(entry.message.content);
+                const parsedSource = interfaceMarked && !snapshot && mayHoldDilSource(source) ? parseDil(source) : null;
+                const preferInterfaceSource = Boolean(interfaceMarked && parsedSource?.evidence);
+                const fallbackAvailable = Boolean(dilFallbackMarkdown(entry.message));
+                const hasWidget = Boolean(snapshot || interfaceMarked || parsedSource?.evidence);
+                const recoverySource = !hasWidget ? '' : snapshot ? 'DOM snapshot' :
+                    preferInterfaceSource ? 'stored interface source' : fallbackAvailable ? 'stored fallback' : 'unavailable';
+                return {
+                    entry, id, recoverySource,
+                    message: payloadMessageToExport(entry, provider.assistantName, format, doc, {
+                        allowEmpty: true, preferInterfaceSource
+                    }),
+                    descriptors: payloadAttachmentDescriptors(payloadRenderableMessage(entry.message))
+                };
+            }).filter(item => item.message);
+            const widgetRecoverySummary = { domSnapshot: 0, storedInterfaceSource: 0, storedFallback: 0, unavailable: 0 };
+            const recoveryKey = {
+                'DOM snapshot': 'domSnapshot', 'stored interface source': 'storedInterfaceSource',
+                'stored fallback': 'storedFallback', unavailable: 'unavailable'
+            };
+            const recoveryByMessage = new Map();
+            for (const item of rendered) {
+                if (!item.recoverySource) continue;
+                widgetRecoverySummary[recoveryKey[item.recoverySource]]++;
+                recoveryByMessage.set(item.id, item.recoverySource);
+            }
             const images = rendered.reduce((count, item) =>
                 count + item.descriptors.filter(descriptor => descriptor.kind === 'image').length, 0);
             const exportedEntries = new Map();
@@ -3543,7 +5004,13 @@
             const imageOptions = { ...options, metadataDeadline: attachmentDeadline(doc, options, images, options.outerDeadline) };
             let imagesRead = 0;
 
-            for (const { entry, message, descriptors } of rendered) {
+            for (const { entry, id, message, descriptors } of rendered) {
+                const snapshot = options.renderedInterfaces?.get(id);
+                if (snapshot) {
+                    message.content = mergeRenderedInterface(message.content, snapshot);
+                } else if (options.pageImages?.has(id)) {
+                    appendMessageEnrichment(message, options.pageImages.get(id).content, null);
+                }
                 for (const descriptor of descriptors) {
                     const name = descriptor.name || (descriptor.kind === 'image' ? 'Image attachment' : 'File attachment');
 
@@ -3557,10 +5024,7 @@
                         continue;
                     }
 
-                    let embedded = null;
-                    if (attachmentRequestTimeout(doc, imageOptions) > 0 && imageBudget.remaining > 0) {
-                        embedded = await fetchEmbeddedImage(doc, descriptor, { ...imageOptions, maxEmbeddedImageBytes: Math.min(imageBudget.perImage, imageBudget.remaining) });
-                    }
+                    const image = await readPayloadImage(doc, descriptor, imageOptions);
                     imagesRead++;
                     emitSafely(options, {
                         phase: 'attachments',
@@ -3572,9 +5036,9 @@
                     // Names repeat ("Generated image") and text can mention them;
                     // the file id is what makes an image this one.
                     const needle = descriptor.fileId || name;
-                    if (embedded) {
-                        imageBudget.remaining -= embedded.size;
-                        appendMessageEnrichment(message, `![${escapeMarkdownLinkText(name)}](${embedded.dataUrl})`, null, needle);
+                    if (image) {
+                        const src = image.external ? escapeMarkdownUrl(image.sourceUrl) : image.dataUrl;
+                        appendMessageEnrichment(message, `![${escapeMarkdownLinkText(name)}](${src})`, null, needle);
                     } else {
                         appendMessageEnrichment(message, `[Image: ${name}]`, null, needle);
                     }
@@ -3583,9 +5047,12 @@
                 const recap = recaps.get(String(entry.message.id || entry.nodeId));
                 if (options.includeReasoning !== false) prependReasoning(message, recap, format);
 
-                const citations = payloadCitations(payloadRenderableMessage(entry.message));
-                if (citations.length > 0) {
-                    message.content = `${message.content}${renderReferences(citations, format)}`.trim();
+                const citations = new Map((snapshot?.citations || []).map(citation => [citation.href, citation]));
+                for (const citation of payloadCitations(payloadRenderableMessage(entry.message))) {
+                    citations.set(citation.href, citation);
+                }
+                if (citations.size > 0) {
+                    message.content = `${message.content}${renderReferences([...citations.values()], format)}`.trim();
                 }
 
                 if (message.senderType === 'assistant' && isInterruptedPayloadMessage(entry)) {
@@ -3611,7 +5078,8 @@
 
             const conversation = buildConversation(doc, provider, options, messages);
             conversation.source = 'payload';
-            conversation.expectedMessages = mainEntries.filter(isRenderablePayloadEntry).length;
+            conversation.expectedMessages = mainEntries.filter(entry => isRenderablePayloadEntry(entry) ||
+                options.renderedInterfaces?.has(String(entry.message.id || entry.nodeId))).length;
             conversation.unreachedMessages = Math.max(0, conversation.expectedMessages - exportedEntries.size);
             conversation.unresolvedReports = entries.unresolvedReports || 0;
             conversation.missedMessages = 0;
@@ -3621,6 +5089,42 @@
             conversation.unfinishedMessages = hasUnfinishedPayloadMessages(entries);
             conversation.complete = conversation.unreachedMessages === 0 && conversation.unresolvedReports === 0 && !conversation.unfinishedMessages;
             conversation.metadataStatus = 'enriched';
+            conversation.imageReport = copyImageReport(imageBudget);
+            if (options.missingWidgetSnapshots?.size) {
+                const exportedNumbers = new Map(Array.from(exportedEntries, ([message, entry]) => [entry, message.index + 1]));
+                let metadataOnly = 0;
+                conversation.missingWidgetSnapshots = entries.flatMap((entry, index) => {
+                    const issue = options.missingWidgetSnapshots.get(String(entry.message.id || entry.nodeId));
+                    if (!issue) return [];
+                    const stored = entry.message;
+                    const metadataKeys = Object.keys(stored.metadata || {}).filter(key => DIL_METADATA_KEY.test(key));
+                    const source = payloadContentText(stored.content);
+                    const parsed = mayHoldDilSource(source) ? parseDil(source) : null;
+                    const messageNumber = exportedNumbers.get(entry);
+                    // Progress records can carry a widget marker and a fallback
+                    // alongside the final reply. A marker alone does not establish
+                    // that an otherwise unobserved, superseded record rendered.
+                    if (!messageNumber && !issue.markup && !parsed?.evidence) {
+                        metadataOnly++;
+                        return [];
+                    }
+                    return [{
+                        ...issue, branchPosition: index + 1, messageNumber,
+                        metadataKeys, hasFallback: Boolean(dilFallbackMarkdown(stored)), sourceLength: source.length,
+                        hasInterfaceSource: Boolean(parsed?.evidence),
+                        recoverySource: recoveryByMessage.get(String(stored.id || entry.nodeId)) || 'unavailable',
+                        reproSource: parsed?.evidence ? widgetReproSource(parsed.nodes) : '',
+                        ...(options.widgetDebugEntries && options.redactWidgetDebug === false ? {
+                            debugSource: parsed?.evidence ? source : '',
+                            debugTurnOutput: messageNumber ? messages[messageNumber - 1]?.content : undefined
+                        } : {})
+                    }];
+                });
+                conversation.widgetScanStatus = options.widgetScanStatus;
+                conversation.widgetScanEvidence = { ...options.widgetScanEvidence, metadataOnly };
+                conversation.widgetRecoverySummary = widgetRecoverySummary;
+                if (conversation.missingWidgetSnapshots.length) conversation.complete = false;
+            }
 
             if (options.includeVariants === true) {
                 // Paired by identity: an entry that rendered nothing would shift
@@ -3635,6 +5139,7 @@
                 }
             }
 
+            attachWidgetDebug(conversation, format, options, entries, exportedEntries);
             return conversation;
         }
 
@@ -3771,14 +5276,13 @@
                             shownOnPage--;
                             continue;
                         }
-                        let embedded = null;
-                        if (attachmentRequestTimeout(doc, imageOptions) > 0 && imageBudget.remaining > 0) {
-                            embedded = await fetchEmbeddedImage(doc, descriptor, { ...imageOptions, maxEmbeddedImageBytes: Math.min(imageBudget.perImage, imageBudget.remaining) });
-                        }
-                        if (embedded) {
-                            imageBudget.remaining -= embedded.size;
-                            const markdown = `![${escapeMarkdownLinkText(name)}](${embedded.dataUrl})`;
-                            const html = `<figure class="embedded-image"><img class="exported-media" src="${sanitizeHtml(embedded.dataUrl)}" alt="${sanitizeHtml(name)}"><figcaption>${sanitizeHtml(name)}</figcaption></figure>`;
+                        const image = await readPayloadImage(doc, descriptor, imageOptions);
+                        if (image) {
+                            const src = image.external ? image.sourceUrl : image.dataUrl;
+                            const markdown = image.external
+                                ? `![${escapeMarkdownLinkText(name)}](${escapeMarkdownUrl(src)})`
+                                : `![${escapeMarkdownLinkText(name)}](${src})`;
+                            const html = `<figure class="embedded-image"><img class="exported-media" src="${sanitizeHtml(src)}" alt="${sanitizeHtml(name)}"><figcaption>${sanitizeHtml(name)}</figcaption></figure>`;
                             appendMessageEnrichment(message, format === 'markdown' ? markdown : null, html, name);
                         } else {
                             const label = `[Image: ${name}]`;
@@ -3812,6 +5316,7 @@
             }
 
             conversation.metadataStatus = 'enriched';
+            conversation.imageReport = copyImageReport(imageBudget);
             return conversation;
         }
 
@@ -3819,9 +5324,14 @@
             const doc = resolveDocument(options.document);
             const provider = providerFor(options.provider, doc);
             const format = options.format || 'markdown';
-            const state = { seen: new Set(), messages: [], container: null, imageBudget: createImageBudget(options) };
+            const state = { seen: new Set(), messages: [], container: null, imageBudget: createImageBudget(options),
+                widgetDebugEntries: options.debugWidgets === true && provider.id === 'chatgpt' ? new Map() : null,
+                redactWidgetDebug: options.redactWidgetDebug };
 
-            findMessages(doc, provider).forEach(messageElement => captureMessage(state, messageElement, provider, format));
+            findMessages(doc, provider).forEach(messageElement => {
+                if (state.widgetDebugEntries) captureWidgetDebug(state, messageElement, provider, messageKey(messageElement, provider));
+                captureMessage(state, messageElement, provider, format);
+            });
 
             // A single pass reads the DOM in document order already; drop the
             // ordering key so the message shape stays the same.
@@ -3830,7 +5340,10 @@
                 delete message.providerMessageId;
             });
 
-            return buildConversation(doc, provider, options, state.messages);
+            const conversation = buildConversation(doc, provider, options, state.messages);
+            conversation.imageReport = copyImageReport(state.imageBudget);
+            attachWidgetDebug(conversation, format, state);
+            return conversation;
         }
 
         // ─── Virtualized (lazy-loaded) conversations ─────────────────────────────
@@ -3866,34 +5379,113 @@
             return Math.min(99, Math.max(0, Math.round((covered / Math.max(1, range.travel)) * 100)));
         }
 
-        function findScrollContainer(doc, provider) {
-            const win = getWindow(doc);
-            const probe = findMessages(doc, provider)[0];
-            let node = probe ? probe.parentElement : null;
-
-            while (node && node !== doc.body && node !== doc.documentElement) {
-                if (node.scrollHeight > node.clientHeight + 10) {
-                    let overflowY = '';
-                    try {
-                        overflowY = win?.getComputedStyle?.(node)?.overflowY || '';
-                    } catch (error) {
-                        // Fall through: a scrollable-looking node is still usable.
-                    }
-                    if (!overflowY || /(auto|scroll|overlay)/.test(overflowY)) return node;
+        // Widget hydration can reflow some turns after their positions were
+        // recorded. Retain the longest sequence that still agrees with branch
+        // order so an outlier doesn't force a full traversal.
+        function orderedWidgetAnchors(assistantIds, missingIds, anchors, range, viewportHeight) {
+            const ordered = [];
+            const ends = [];
+            for (const id of assistantIds) {
+                const position = anchors.get(id);
+                if (missingIds.has(id) || position === undefined || position < range.top || position > range.bottom) continue;
+                const band = Math.floor(position / Math.max(1, viewportHeight / 4));
+                let low = 0;
+                let high = ends.length;
+                while (low < high) {
+                    const middle = Math.floor((low + high) / 2);
+                    if (ends[middle].band <= band) low = middle + 1;
+                    else high = middle;
                 }
-                node = node.parentElement;
+                const anchor = { id, position, band, previous: ends[low - 1] };
+                ordered.push(anchor);
+                ends[low] = anchor;
             }
-
-            const root = doc.scrollingElement || doc.documentElement;
-            return root && root.scrollHeight > root.clientHeight + 10 ? root : null;
+            const stable = new Set();
+            for (let anchor = ends.at(-1); anchor; anchor = anchor.previous) stable.add(anchor);
+            return new Map(ordered.filter(anchor => stable.has(anchor)).map(({ id, position }) => [id, position]));
         }
 
-        // Wait for the provider to finish mounting whatever the scroll revealed,
-        // instead of sleeping a fixed guess. Resolves as soon as the container has
-        // been quiet for `quiet` ms, and never waits longer than the old fixed
-        // delay — so this can only be faster, never less thorough. Falls back to
-        // the plain sleep where MutationObserver is unavailable.
-        function awaitRenderSettled(doc, container, maxWait, quiet) {
+        // Use one viewport of padding around the nearest retained positions.
+        function widgetRecoveryRanges(assistantIds, missingIds, anchors, range, viewportHeight) {
+            if (!anchors.size) return [];
+            const ranges = [];
+            let previous = range.top;
+            let pending = [];
+            const finishGap = next => {
+                if (pending.length) ranges.push({
+                    top: Math.max(range.top, previous - viewportHeight),
+                    bottom: Math.min(range.bottom, next + viewportHeight),
+                    probes: pending.map((id, index) => ({
+                        id, position: previous + (next - previous) * (index + 1) / (pending.length + 1)
+                    })),
+                    ids: pending
+                });
+                pending = [];
+            };
+            for (const id of assistantIds) {
+                if (missingIds.has(id)) pending.push(id);
+                const anchor = anchors.get(id);
+                if (anchor === undefined) continue;
+                const position = Math.max(previous, Math.min(range.bottom, anchor));
+                finishGap(position);
+                previous = position;
+            }
+            finishGap(range.bottom);
+            // Keep overlapping gaps independent. Joining them could turn several
+            // useful ranges into one full-length range that the retry would skip.
+            return ranges.filter(gap => gap.bottom - gap.top < range.travel)
+                .sort((a, b) => (a.bottom - a.top) - (b.bottom - b.top));
+        }
+
+        function findScrollContainer(doc, provider, messages = findMessages(doc, provider)) {
+            const win = getWindow(doc);
+            const root = doc.scrollingElement || doc.documentElement;
+            const timelines = new Set(provider.id === 'chatgpt' ? queryAll(doc, '[data-app-action-timeline-scroll]') : []);
+            const coverage = new Map();
+            for (const message of messages) {
+                for (let node = message.parentElement; node && node !== root && node !== doc.documentElement; node = node.parentElement) {
+                    coverage.set(node, (coverage.get(node) || 0) + 1);
+                }
+            }
+            for (const timeline of timelines) {
+                if (!coverage.has(timeline)) coverage.set(timeline, 0);
+            }
+
+            // A pinned or duplicated turn can sit outside the scrolling transcript.
+            // Prefer the container shared by the most mounted turns.
+            let container = null;
+            let bestCoverage = -1;
+            let hiddenContainer = null;
+            let hiddenCoverage = 0;
+            for (const [node, count] of coverage) {
+                const timeline = timelines.has(node);
+                if (node.clientHeight <= 0 || node.scrollHeight - node.clientHeight <= (timeline ? 0 : 10)) continue;
+                if (count < bestCoverage || (count === bestCoverage && (!timeline || timelines.has(container)))) continue;
+                let overflowY = '';
+                try {
+                    overflowY = win?.getComputedStyle?.(node)?.overflowY || '';
+                } catch (error) {
+                    // The dimensions still identify a scrollable-looking element.
+                }
+                // Some ChatGPT layouts hide overflow on the transcript without
+                // marking it as a timeline. Consider it only if the usual
+                // scrollers are absent and it contains mounted messages.
+                if (provider.id === 'chatgpt' && !timeline && overflowY === 'hidden' && count > hiddenCoverage) {
+                    hiddenContainer = node;
+                    hiddenCoverage = count;
+                }
+                if (overflowY && !['auto', 'scroll', 'overlay'].includes(overflowY) && !(timeline && overflowY === 'hidden')) continue;
+                container = node;
+                bestCoverage = count;
+            }
+            if (container) return container;
+
+            return root && root.scrollHeight > root.clientHeight + 10 ? root : hiddenContainer;
+        }
+
+        // End after a quiet interval, or the ceiling if a cold loader has not
+        // mutated the DOM yet and the caller is explicitly waiting for it.
+        function awaitRenderSettled(doc, container, maxWait, quiet, awaitMutation = false) {
             const win = getWindow(doc);
             const setTimer = win?.setTimeout?.bind(win) || setTimeout;
             const clearTimer = win?.clearTimeout?.bind(win) || clearTimeout;
@@ -3931,9 +5523,8 @@
                     finish();
                     return;
                 }
-                // Nothing mounting at all still costs one quiet interval, not a
-                // full delay.
-                quietTimer = setTimer(finish, quiet);
+                // Warm scroll stops can settle even when nothing had to mount.
+                if (!awaitMutation) quietTimer = setTimer(finish, quiet);
             });
         }
 
@@ -3988,11 +5579,21 @@
             return Boolean(chatGptConversationId(doc));
         }
 
+        function hasPageImage(messageElement, provider, roles) {
+            return providerIds(providerMessageId(messageElement, provider)).some(id => roles.has(id)) &&
+                queryAll(selectContentRoot(messageElement, provider), 'img, canvas').some(image =>
+                    !image.closest('[hidden], [data-assistant-sources-payload]') &&
+                    (matches(image, 'canvas') || (image.getAttribute('alt') !== '' &&
+                        (directMediaSource(image) || image.hasAttribute('srcset') || image.closest('picture') ||
+                            normalizeWhitespace(image.getAttribute('alt'))))));
+        }
+
         async function extractConversationFull(options = {}) {
-            options = { ...options, imageBudget: { ...createImageBudget(options), deferred: new Map() } };
+            options = { ...options, imageBudget: { ...createImageBudget(options), deferred: new Map(), pendingImageSources: new Set() } };
             const doc = resolveDocument(options.document);
             const provider = providerFor(options.provider, doc);
             const format = options.format || 'markdown';
+            if (options.debugWidgets === true && provider.id === 'chatgpt') options.widgetDebugEntries = new Map();
 
             if (canUsePayloadSource(doc, provider, format, options)) {
                 const emit = event => emitSafely(options, event);
@@ -4015,8 +5616,39 @@
                         payloadOptions.metadataDeadline = Math.min(options.metadataDeadline ?? Infinity,
                             now(win) + (options.metadataMaxDuration ?? METADATA_MAX_DURATION));
                         emit({ phase: 'rendering', messages: 0, lines: 0, percent: 40 });
-                        const conversation = await renderConversationFromPayload(payload, doc, provider, payloadOptions);
+                        const entries = activePayloadMessages(payload);
+                        // Keep stored ordering and attachments while reading live
+                        // widget state from matching assistant messages.
+                        const assistants = entries.filter(entry =>
+                            entry.message.author?.role === 'assistant' && isMainPayloadMessage(entry));
+                        const interfaceIds = new Set(assistants.filter(({ message }) => isPayloadInterfaceReply(message))
+                            .map(({ message, nodeId }) => String(message.id || nodeId)));
+                        const assistantIds = new Set(assistants.map(({ message, nodeId }) => String(message.id || nodeId)));
+                        const pageImageRoles = new Map(mainPayloadMessages(entries, true).filter(entry =>
+                            !payloadAttachmentDescriptors(payloadRenderableMessage(entry.message)).some(descriptor => descriptor.kind === 'image'))
+                            .map(entry => [String(entry.message.id || entry.nodeId), payloadMessageRole(entry.message, true)]));
+                        const mounted = interfaceIds.size || doc.querySelector(`${INTERFACE_ROOT_SELECTOR}, img, canvas`)
+                            ? findMessages(doc, provider) : [];
+                        const mountedWidgets = mounted.map(element =>
+                            hasRenderedInterface(messageScope(element, provider))
+                                ? renderedInterfaceMessageId(element, provider, assistantIds) : '').filter(Boolean);
+                        const mountedImages = mounted.some(element => hasPageImage(element, provider, pageImageRoles));
+                        // A stored marker can trigger a sweep even when its widget
+                        // is still off screen. Anchor the sweep to the active branch.
+                        const activeIds = options.scroll === false || !interfaceIds.size ? null :
+                            new Set(entries.map(({ message, nodeId }) => String(message.id || nodeId)));
+                        if (options.widgetDebugEntries || mountedWidgets.length || mountedImages || (activeIds && mounted.some(element =>
+                            providerIds(providerMessageId(element, provider)).some(id => activeIds.has(id))))) {
+                            const standaloneIds = new Set(mainPayloadMessages(entries, true)
+                                .map(({ message, nodeId }) => String(message.id || nodeId)));
+                            options = { ...payloadOptions, interfacePayload: payload, pageImageRoles,
+                                interfaceIds: new Set([...interfaceIds, ...mountedWidgets]), assistantIds,
+                                recoveryInterfaceIds: new Set([...mountedWidgets, ...[...interfaceIds].filter(id => standaloneIds.has(id))]) };
+                        }
+                        const conversation = options.interfacePayload ? null :
+                            await renderConversationFromPayload(payload, doc, provider, payloadOptions);
                         if (conversation) {
+                            conversation.imageReport = copyImageReport(payloadOptions.imageBudget);
                             const lines = conversation.messages.reduce(
                                 (total, message) => total + String(message.content).split('\n').length, 0);
                             const last = conversation.messages[conversation.messages.length - 1];
@@ -4039,7 +5671,7 @@
                     }
                     // Remember what we learned so the DOM path does not re-ask.
                     options = { ...options, chatGptPayload: payload || null, chatGptAuth: payloadOptions.chatGptAuth };
-                    console.info('[Chat Exporter] Falling back to reading the page, which requires scrolling the whole conversation.');
+                    if (!options.interfacePayload) console.info('[Chat Exporter] Falling back to reading the page, which requires scrolling the whole conversation.');
                 } catch (error) {
                     // Any failure here is a reason to read the page instead, never a
                     // reason to fail the export.
@@ -4053,30 +5685,132 @@
             const win = getWindow(doc);
             const wait = ms => new Promise(resolve => (win?.setTimeout || setTimeout)(resolve, ms));
 
-            const container = options.scroll === false ? null : findScrollContainer(doc, provider);
-
             const emitProgress = event => emitSafely(options, event);
 
-            const state = { seen: new Set(), messages: [], container, lines: 0, imageBudget: options.imageBudget };
+            const state = { seen: new Set(), messages: [], container: null, lines: 0, imageBudget: options.imageBudget,
+                widgetDebugEntries: options.widgetDebugEntries,
+                redactWidgetDebug: options.redactWidgetDebug,
+                renderedInterfaces: options.interfacePayload ? new Map() : null,
+                pageImages: options.interfacePayload ? new Map() : null };
             const seenKeys = new Set();
             // Turns that were on screen but had nothing to serialize yet. They are
             // the reason for the return pass below.
             const pendingKeys = new Set();
             let messageSelector = null;
+            const inspectedAssistants = new Set();
+            const matchedAssistantTurns = new Set();
+            const assistantOrder = new Map(Array.from(options.assistantIds || [], (id, index) => [id, index]));
+            const layoutBounds = (node, scroller) => {
+                if (!node || !scroller.contains(node)) return null;
+                const rect = node.getBoundingClientRect();
+                return rect.height > 0 || rect.width > 0 ? rect : null;
+            };
+            const liveScrollPosition = (scope, scroller, range) => {
+                const bounds = layoutBounds(scope, scroller) || layoutBounds(scope?.closest?.('[data-turn-key]'), scroller) ||
+                    layoutBounds(scope?.querySelector?.('[data-d-direction]'), scroller) ||
+                    layoutBounds(scope?.firstElementChild, scroller);
+                if (!bounds) return undefined;
+                const viewportTop = scroller === doc.scrollingElement || scroller === doc.documentElement
+                    ? 0 : scroller.getBoundingClientRect().top + scroller.clientTop;
+                const position = scroller.scrollTop + bounds.top - viewportTop;
+                return Number.isFinite(position) && position >= range.top && position <= range.bottom ? position : undefined;
+            };
+            let oldestObservedAssistant = Infinity;
+            const widgetScrollAnchors = new Map();
+            const visibleWidgetTurns = new Set();
+            const waitedForWidgets = new Set();
+            const reachedWidgetTurns = new Map();
+            const unmatchedWidgetTurns = new Map();
+            const widgetCaptureFailures = new Map();
+            const fixtureSamples = new Map();
+            let widgetSample = '';
+            let assistantSample = '';
             // Returns how many turns on screen are not readable yet. Only those
             // are worth a second look: a turn that never fills in — an
             // interrupted reply's empty unit — once made every later step wait
             // twice, and a live sweep took 370 ms a step.
             const capture = () => {
+                visibleWidgetTurns.clear();
                 messageSelector = messageSelector || resolveMessageSelector(doc, provider);
+                let candidates = findMessageCandidates(doc, messageSelector);
+                if (messageSelector && candidates.length === 0) {
+                    messageSelector = resolveMessageSelector(doc, provider);
+                    candidates = findMessageCandidates(doc, messageSelector);
+                }
+                rebindPendingImages(state.imageBudget, candidates, provider, state.container);
                 let waiting = 0;
-                findMessageCandidates(doc, messageSelector).forEach(messageElement => {
+                candidates.forEach(messageElement => {
+                    let interfaceId = state.renderedInterfaces ? renderedInterfaceMessageId(messageElement, provider, options.assistantIds) : '';
+                    if (state.widgetDebugEntries) captureWidgetDebug(state, messageElement, provider,
+                        messageKey(messageElement, provider, state.container), interfaceId);
+                    if (state.renderedInterfaces && !interfaceId && !hasPageImage(messageElement, provider, options.pageImageRoles)) return;
+                    if (interfaceId) {
+                        const scope = messageScope(messageElement, provider);
+                        for (const id of providerIds(providerMessageId(messageElement, provider))) {
+                            if (id !== interfaceId && options.interfaceIds.has(id) && !unmatchedWidgetTurns.has(id)) {
+                                unmatchedWidgetTurns.set(id, { markup: widgetDiagnosticMarkup(scope), scope });
+                            }
+                        }
+                        matchedAssistantTurns.add(interfaceId);
+                        oldestObservedAssistant = Math.min(oldestObservedAssistant, assistantOrder.get(interfaceId));
+                        const scroller = state.container;
+                        if (scroller) {
+                            const viewportTop = scroller === doc.scrollingElement || scroller === doc.documentElement
+                                ? 0 : scroller.getBoundingClientRect().top + scroller.clientTop;
+                            // An empty widget can have a zero-height layout box
+                            // under a wrapper that uses display: contents.
+                            const bounds = layoutBounds(scope, scroller) || layoutBounds(scope.closest('[data-turn-key]'), scroller) ||
+                                layoutBounds(scope.querySelector('[data-d-direction]'), scroller) || layoutBounds(scope.firstElementChild, scroller);
+                            const pastTop = bounds?.height === 0 ? bounds.top >= viewportTop : bounds?.bottom > viewportTop;
+                            if (pastTop && bounds.top < viewportTop + scroller.clientHeight) {
+                                widgetScrollAnchors.set(interfaceId, scroller.scrollTop);
+                                visibleWidgetTurns.add(interfaceId);
+                            }
+                        }
+                        if (state.renderedInterfaces.has(interfaceId)) return;
+                        const hasWidget = hasRenderedInterface(scope);
+                        if (!assistantSample) assistantSample = widgetDiagnosticMarkup(scope);
+                        if (options.interfaceIds.has(interfaceId) || hasWidget) {
+                            const previous = reachedWidgetTurns.get(interfaceId);
+                            if (!previous || !previous.hasWidget) {
+                                reachedWidgetTurns.set(interfaceId, {
+                                    hasWidget: Boolean(previous?.hasWidget || hasWidget),
+                                    markup: widgetDiagnosticMarkup(scope), scope
+                                });
+                            }
+                            if (hasWidget) {
+                                const widget = [scope, ...queryAll(scope, INTERFACE_ROOT_SELECTOR)]
+                                    .find(node => matches(node, INTERFACE_ROOT_SELECTOR) && !node.closest('[hidden], [aria-hidden="true"]'));
+                                if (!widgetSample) widgetSample = widgetDiagnosticMarkup(widget);
+                                const shape = [widget, ...queryAll(widget, '[data-d-component]').slice(0, 20)]
+                                    .map(node => node.getAttribute('data-d-component')).join(' ');
+                                if (fixtureSamples.size < 4 && !fixtureSamples.has(shape)) {
+                                    fixtureSamples.set(shape, widgetReproMarkup(scope, `reference-${fixtureSamples.size + 1}`));
+                                }
+                            }
+                        } else if (!hasWidget && isValidMessage(messageElement, provider)) {
+                            inspectedAssistants.add(interfaceId);
+                            if (!hasPageImage(messageElement, provider, options.pageImageRoles)) return;
+                            interfaceId = '';
+                        }
+                    }
                     const key = messageKey(messageElement, provider, state.container);
                     if (seenKeys.has(key)) return;
                     // A virtualizer mounts the turn before it fills in the text, so
                     // a message seen empty must stay eligible for a later pass —
                     // marking it seen here would drop it from the export for good.
-                    if (isValidMessage(messageElement, provider) && captureMessage(state, messageElement, provider, format)) {
+                    let captured = false;
+                    try {
+                        captured = isValidMessage(messageElement, provider) && captureMessage(state, messageElement, provider, format, interfaceId);
+                    } catch (error) {
+                        if (!interfaceId) throw error;
+                        widgetCaptureFailures.set(interfaceId, widgetDiagnosticTrace(error));
+                    }
+                    if (captured) {
+                        if (interfaceId) {
+                            inspectedAssistants.add(interfaceId);
+                            reachedWidgetTurns.delete(interfaceId);
+                        }
                         seenKeys.add(key);
                         pendingKeys.delete(key);
                         return;
@@ -4085,6 +5819,26 @@
                     waiting++;
                 });
                 return waiting;
+            };
+            // Stored markers identify some widgets. Inspect the other eligible
+            // assistant turns as well before ending a sweep early.
+            const allAssistantsInspected = () => state.renderedInterfaces !== null &&
+                inspectedAssistants.size === options.assistantIds.size;
+            const needsWidgetRecovery = () => state.renderedInterfaces !== null &&
+                [...options.recoveryInterfaceIds].some(id => !state.renderedInterfaces.has(id));
+            const missingWidgetPrefix = () => {
+                const missing = [];
+                if (!state.renderedInterfaces) return missing;
+                // Before the first snapshot, a matched newer assistant turn can
+                // show that the missing widgets are in history we have yet to see.
+                const hasSnapshots = state.renderedInterfaces.size > 0;
+                if (!hasSnapshots && !Number.isFinite(oldestObservedAssistant)) return missing;
+                for (const [id, index] of assistantOrder) {
+                    if (!options.recoveryInterfaceIds.has(id)) continue;
+                    if (state.renderedInterfaces.has(id) || (!hasSnapshots && index >= oldestObservedAssistant)) break;
+                    missing.push(id);
+                }
+                return missing;
             };
 
             // An export must not be able to hang the page: every phase runs against
@@ -4155,25 +5909,71 @@
             const settled = options.awaitStreaming === false
                 ? true
                 : await awaitStreamingSettled(doc, provider, wait, outOfTime);
+            let container = options.scroll === false ? null : findScrollContainer(doc, provider);
+            state.container = container;
 
             // Replaces a container that client-side navigation swapped out from
             // under the sweep; writes to a detached node go nowhere.
             const reattach = scroller => {
                 if (scroller.isConnected !== false) return scroller;
                 const replacement = findScrollContainer(doc, provider);
-                if (replacement) state.container = replacement;
+                if (replacement) {
+                    state.container = replacement;
+                    widgetScrollAnchors.clear();
+                }
                 return replacement;
             };
 
-            const sweepDownward = async scroller => {
+            let scrollSteps = 0;
+            let widgetRetrySteps = 0;
+            let widgetRetryRecovered = 0;
+            let targetedWidgetRanges = 0;
+            let directlyRevisitedWidgets = 0;
+            let usableWidgetAnchors = 0;
+            let broadWidgetRetry = false;
+            let olderHistoryRetry = false;
+            let olderHistoryLoads = 0;
+            let firstScanReachedOlderEdge = false;
+            let retriedWidgetScan = false;
+            let widgetRecoveryGrace = 0;
+            let capturedAtLastGrace = 0;
+            const widgetRetryExpired = () => {
+                if (!outOfTime()) return false;
+                // A productive default retry can finish loading the remaining
+                // widgets. Leave an explicit maxDuration as a hard cap.
+                if (options.maxDuration !== undefined || widgetRecoveryGrace >= MAX_WIDGET_RECOVERY_GRACE ||
+                    state.renderedInterfaces.size <= capturedAtLastGrace || !needsWidgetRecovery()) return true;
+                capturedAtLastGrace = state.renderedInterfaces.size;
+                widgetRecoveryGrace += WIDGET_RECOVERY_GRACE;
+                deadline += WIDGET_RECOVERY_GRACE;
+                return outOfTime();
+            };
+            // A fixed minimum step can skip an entire mounted range in a small window.
+            const scrollStep = scroller => Math.max(1, Math.floor(scroller.clientHeight * 0.75));
+            const captureScrollStop = async (scroller, retry = false) => {
+                const settle = waitForChange => awaitRenderSettled(doc, scroller,
+                    Math.min(scrollDelay, Math.max(0, deadline - now(win))), renderQuiet, waitForChange);
+                await settle(retry);
+                if (capture() > 0 && !outOfTime()) {
+                    await settle(state.renderedInterfaces !== null);
+                    capture();
+                }
+                await waitForPendingImageSources(state.imageBudget, scroller, wait, deadline - now(win));
+            };
+            const sweepDownward = async (scroller, retry = false, keepRecovering = needsWidgetRecovery) => {
                 // Pin to the top until the container stops growing so providers
                 // that lazily prepend older history finish loading it. Two stable
                 // rounds, because a virtualizer can pause between batches.
                 let previousHeight = -1;
                 let stableHeights = 0;
                 let guard = 0;
-                while (stableHeights < 2 && guard++ < maxScrollSteps && !outOfTime()) {
+                if (retry) {
                     scroller.scrollTop = scrollRange(scroller).top;
+                    await captureScrollStop(scroller, true);
+                }
+                while (!retry && stableHeights < 2 && guard++ < maxScrollSteps && !outOfTime()) {
+                    scroller.scrollTop = scrollRange(scroller).top;
+                    firstScanReachedOlderEdge ||= scroller.scrollTop <= scrollRange(scroller).top + BOTTOM_TOLERANCE;
                     // Deliberately the full delay, not the mutation-driven
                     // settle: this loop waits on a *network* fetch of older
                     // history, which produces no DOM mutation until it lands.
@@ -4186,6 +5986,7 @@
                 }
 
                 capture();
+                if (allAssistantsInspected()) return scroller;
 
                 // Sweep down in overlapping steps, capturing whatever the
                 // virtualizer renders at each stop. Progress is judged by messages
@@ -4194,8 +5995,9 @@
                 // scrollTop backwards mid-sweep and would end the sweep early,
                 // exporting only the fragment captured so far.
                 let stalls = 0;
-                guard = 0;
-                while (guard++ < maxScrollSteps && !outOfTime()) {
+                while (scrollSteps < maxScrollSteps && (!retry || keepRecovering()) &&
+                    !(retry ? widgetRetryExpired() : outOfTime())) {
+                    scrollSteps++;
                     await awaitVisible();
                     const current = reattach(scroller);
                     if (!current) break;
@@ -4203,21 +6005,12 @@
 
                     const beforeTop = scroller.scrollTop;
                     const beforeCount = state.messages.length;
-                    scroller.scrollTop = beforeTop + Math.max(scroller.clientHeight * 0.75, 200);
-                    await awaitRenderSettled(doc, scroller, scrollDelay, renderQuiet);
-
-                    // Turns mount before their text renders. Give the ones that were
-                    // not ready a moment and look again here, while they are still on
-                    // screen — once the sweep moves on they are gone, and providers
-                    // that snap back to the newest message make a return trip
-                    // impossible.
-                    if (capture() > 0 && !outOfTime()) {
-                        await awaitRenderSettled(doc, scroller, scrollDelay, renderQuiet);
-                        capture();
-                    }
+                    scroller.scrollTop = beforeTop + scrollStep(scroller);
+                    await captureScrollStop(scroller, retry);
 
                     reportProgress(scroller);
                     emitProgress({ ...describe('sweep'), percent: sweepPercent(scroller) });
+                    if (allAssistantsInspected()) return scroller;
 
                     if (scroller.scrollTop > beforeTop || state.messages.length > beforeCount) {
                         stalls = 0;
@@ -4233,12 +6026,9 @@
                 // position that happened to be: a real conversation stalled at
                 // 85% and shipped without its last two messages, which are
                 // exactly the ones a reader notices are missing.
-                if (!outOfTime()) {
+                if ((!retry || keepRecovering()) && !(retry ? widgetRetryExpired() : outOfTime())) {
                     scroller.scrollTop = scrollRange(scroller).bottom;
-                    await awaitRenderSettled(doc, scroller, scrollDelay, renderQuiet);
-                    if (capture() > 0 && !outOfTime()) {
-                        await awaitRenderSettled(doc, scroller, scrollDelay, renderQuiet);
-                    }
+                    await captureScrollStop(scroller, retry);
                 }
                 return scroller;
             };
@@ -4251,30 +6041,39 @@
             // messages. Sweeping up from the newest message loads each batch on
             // the way, and positions measured from the bottom never move when
             // history is prepended above them.
-            const awaitOlderHistory = async scroller => {
+            const awaitOlderHistory = async (scroller, retry, oldestTarget, until = Infinity) => {
                 const height = scroller.scrollHeight;
+                const oldest = oldestObservedAssistant;
                 emitProgress(describe('history'));
                 let quietSince = now(win);
-                while (now(win) - quietSince < historyWait && !outOfTime()) {
+                while (now(win) < until && now(win) - quietSince < historyWait &&
+                    !(retry ? widgetRetryExpired() : outOfTime())) {
                     scroller.scrollTop = scrollRange(scroller).top;
-                    await wait(Math.min(scrollDelay, 250));
-                    if (scroller.scrollHeight !== height) return true;
+                    await wait(Math.min(scrollDelay, 250, Math.max(0, until - now(win))));
+                    if (state.renderedInterfaces) capture();
+                    // A virtualizer can replace reserved space with actual turns
+                    // without changing scrollHeight.
+                    if (scroller.scrollHeight !== height || oldestObservedAssistant < oldest ||
+                        (oldestTarget && state.renderedInterfaces.has(oldestTarget))) {
+                        olderHistoryLoads++;
+                        return true;
+                    }
                     if (doc.hidden) {
                         if (!(await awaitVisible())) return false;
                         quietSince = now(win);
                     }
                 }
-                return scroller.scrollHeight !== height;
+                return false;
             };
 
-            const sweepUpward = async scroller => {
+            const sweepUpward = async (scroller, retry = false, keepRecovering = needsWidgetRecovery) => {
                 scroller.scrollTop = scrollRange(scroller).bottom;
-                await awaitRenderSettled(doc, scroller, scrollDelay, renderQuiet);
-                capture();
+                await captureScrollStop(scroller, retry);
 
                 let stalls = 0;
-                let guard = 0;
-                while (guard++ < maxScrollSteps && !outOfTime()) {
+                while (scrollSteps < maxScrollSteps && !allAssistantsInspected() && (!retry || keepRecovering()) &&
+                    !(retry ? widgetRetryExpired() : outOfTime())) {
+                    scrollSteps++;
                     await awaitVisible();
                     const current = reattach(scroller);
                     if (!current) break;
@@ -4282,25 +6081,24 @@
 
                     const beforeTop = scroller.scrollTop;
                     const beforeCount = state.messages.length;
-                    scroller.scrollTop = beforeTop - Math.max(scroller.clientHeight * 0.75, 200);
-                    await awaitRenderSettled(doc, scroller, scrollDelay, renderQuiet);
-                    if (capture() > 0 && !outOfTime()) {
-                        await awaitRenderSettled(doc, scroller, scrollDelay, renderQuiet);
-                        capture();
-                    }
+                    scroller.scrollTop = beforeTop - scrollStep(scroller);
+                    await captureScrollStop(scroller, retry);
+                    const atOlderEdge = scroller.scrollTop <= scrollRange(scroller).top + BOTTOM_TOLERANCE;
+                    if (!retry && atOlderEdge) firstScanReachedOlderEdge = true;
 
                     reportProgress(scroller, true);
                     // Coverage of what has loaded so far: it reads lower after a
                     // batch of older history lands, rather than sitting at 99%
                     // while half the conversation is still to come.
                     emitProgress({ ...describe('sweep'), percent: sweepPercent(scroller, true) });
+                    if (allAssistantsInspected()) return scroller;
 
                     if (scroller.scrollTop < beforeTop || state.messages.length > beforeCount) {
                         stalls = 0;
                         continue;
                     }
-                    if (scroller.scrollTop <= scrollRange(scroller).top + BOTTOM_TOLERANCE) {
-                        if (await awaitOlderHistory(scroller)) {
+                    if (atOlderEdge) {
+                        if (!retry && await awaitOlderHistory(scroller, false)) {
                             stalls = 0;
                             continue;
                         }
@@ -4311,19 +6109,149 @@
                 return scroller;
             };
 
-            if (container) {
+            const retryWidgetRanges = async (scroller, forward, retryKnownTurns = true) => {
+                const range = scrollRange(scroller);
+                const height = scroller.scrollHeight;
+                const revisit = async (position, ids) => {
+                    if (widgetRetryExpired() || scrollSteps >= maxScrollSteps || !(await awaitVisible())) return false;
+                    if (!scroller.isConnected || Math.abs(scroller.scrollHeight - height) > scroller.clientHeight) return false;
+                    scroller.scrollTop = position;
+                    scrollSteps++;
+                    await captureScrollStop(scroller, true);
+                    const stillVisible = id => visibleWidgetTurns.has(id) && !state.renderedInterfaces.has(id);
+                    const loading = ids.filter(id => !waitedForWidgets.has(id) && stillVisible(id));
+                    const waitUntil = Math.min(deadline, now(win) + Math.min(scrollDelay * 4, 1500));
+                    // Other mutations can settle a scroll stop while the widget
+                    // is still loading. Keep this viewport until the target is
+                    // captured, disappears, or reaches its one-time wait limit.
+                    while (loading.some(stillVisible) && !doc.hidden && scroller.isConnected) {
+                        const remaining = waitUntil - now(win);
+                        if (remaining <= 0) break;
+                        loading.forEach(id => waitedForWidgets.add(id));
+                        await awaitRenderSettled(doc, scroller, Math.min(remaining, 250), renderQuiet, true);
+                        capture();
+                    }
+                    reportProgress(scroller, !forward);
+                    emitProgress({ ...describe('sweep'), percent: sweepPercent(scroller, !forward) });
+                    return true;
+                };
+                for (const id of retryKnownTurns ? options.recoveryInterfaceIds : []) {
+                    if (state.renderedInterfaces.has(id) || !reachedWidgetTurns.has(id)) continue;
+                    // A cached scrollTop can drift when nearby widgets hydrate.
+                    // Recompute from the still-mounted message when possible, and
+                    // retain the saved anchor for virtualized or detached turns.
+                    const position = liveScrollPosition(reachedWidgetTurns.get(id)?.scope, scroller, range) ??
+                        widgetScrollAnchors.get(id);
+                    if (position === undefined || position < range.top || position > range.bottom) continue;
+                    if (!(await revisit(position, [id]))) return reattach(scroller) || scroller;
+                    directlyRevisitedWidgets++;
+                }
+                const missing = new Set([...options.recoveryInterfaceIds].filter(id => !state.renderedInterfaces.has(id)));
+                const anchors = orderedWidgetAnchors(options.assistantIds, missing, widgetScrollAnchors, range, scroller.clientHeight);
+                usableWidgetAnchors = anchors.size;
+                const gaps = widgetRecoveryRanges(options.assistantIds, missing, anchors, range, scroller.clientHeight);
+                // Give each missing turn an estimated stop before walking any
+                // long gap. A midpoint can land in a tall neighboring turn.
+                for (const gap of gaps) {
+                    if (widgetRetryExpired() || scrollSteps >= maxScrollSteps) break;
+                    if (!gap.ids.some(id => !state.renderedInterfaces.has(id))) continue;
+                    targetedWidgetRanges++;
+                    for (const { id, position } of forward ? gap.probes : gap.probes.slice().reverse()) {
+                        if (state.renderedInterfaces.has(id)) continue;
+                        if (!(await revisit(position, [id]))) return reattach(scroller) || scroller;
+                    }
+                }
+                for (const gap of gaps) {
+                    if (widgetRetryExpired() || scrollSteps >= maxScrollSteps) break;
+                    const stillMissing = () => gap.ids.some(id => !state.renderedInterfaces.has(id));
+                    const end = forward ? gap.bottom : gap.top;
+                    const direction = forward ? 1 : -1;
+                    let position = forward ? gap.top : gap.bottom;
+                    while (stillMissing() && scrollSteps < maxScrollSteps && !widgetRetryExpired()) {
+                        if (!(await revisit(position, gap.ids))) return reattach(scroller) || scroller;
+                        if (position === end) break;
+                        const next = position + direction * scrollStep(scroller);
+                        position = forward ? Math.min(end, next) : Math.max(end, next);
+                    }
+                }
+                return scroller;
+            };
+
+            const retryOlderWidgetPrefix = async scroller => {
+                const prefix = missingWidgetPrefix();
+                if (olderHistoryRetry || !prefix.length || scrollSteps >= maxScrollSteps || widgetRetryExpired()) return scroller;
+                olderHistoryRetry = true;
+                // Hold the loading edge for older batches. Reserve half the
+                // remaining time for targeted retries and any final sweep.
+                const started = now(win);
+                const until = started + (deadline - started) / 2;
+                scroller.scrollTop = scrollRange(scroller).top;
+                await captureScrollStop(scroller, true);
+                while (!state.renderedInterfaces.has(prefix[0]) && now(win) < until &&
+                    await awaitOlderHistory(scroller, true, prefix[0], until)) {
+                    capture();
+                }
+                return scroller;
+            };
+
+            if (state.renderedInterfaces) capture();
+            if (!container && options.scroll !== false && needsWidgetRecovery()) {
+                // The timeline can finish mounting after the payload and visible
+                // turns are ready. Recheck it before falling back to stored widgets.
+                const until = Math.min(deadline, now(win) + SCROLL_CONTAINER_WAIT);
+                while (!container && now(win) < until) {
+                    await wait(Math.min(100, Math.max(0, until - now(win))));
+                    const mounted = messageSelector ? findMessageCandidates(doc, messageSelector) : undefined;
+                    container = findScrollContainer(doc, provider, mounted);
+                }
+                state.container = container;
+            }
+            if (container && (!allAssistantsInspected() || state.imageBudget.pendingImageSources.size)) {
                 const originalTop = container.scrollTop;
                 let scroller = container;
 
                 try {
                     await awaitVisible();
 
-                    if (scrollRange(scroller).reversed) {
-                        scroller = await sweepUpward(scroller);
+                    const reversed = scrollRange(scroller).reversed;
+                    if (!allAssistantsInspected()) {
+                        scroller = await (reversed ? sweepUpward(scroller) : sweepDownward(scroller));
+                        capture();
                     } else {
-                        scroller = await sweepDownward(scroller);
+                        await waitForPendingImageSources(state.imageBudget, scroller, wait, deadline - now(win));
                     }
-                    capture();
+                    if (needsWidgetRecovery() && scrollSteps < maxScrollSteps && !outOfTime()) {
+                        // A second pass starts where the first ended and gives cold
+                        // loaders time to mutate before treating a viewport as ready.
+                        retriedWidgetScan = true;
+                        const firstPassSteps = scrollSteps;
+                        const firstPassWidgets = state.renderedInterfaces.size;
+                        capturedAtLastGrace = firstPassWidgets;
+                        console.info('[Chat Exporter] Revisiting the transcript to wait for missing widget turns.');
+                        scroller = await retryOlderWidgetPrefix(scroller);
+                        if (needsWidgetRecovery() && scrollSteps < maxScrollSteps && !widgetRetryExpired()) {
+                            scroller = await retryWidgetRanges(scroller, reversed);
+                        }
+                        scroller = await retryOlderWidgetPrefix(scroller);
+                        if (targetedWidgetRanges && needsWidgetRecovery() && scrollSteps < maxScrollSteps && !widgetRetryExpired()) {
+                            // Use the newly observed positions to revisit the gap
+                            // from the other direction before restarting at an edge.
+                            scroller = await retryWidgetRanges(scroller, !reversed, false);
+                        }
+                        scroller = await retryOlderWidgetPrefix(scroller);
+                        if (needsWidgetRecovery() && scrollSteps < maxScrollSteps && !widgetRetryExpired()) {
+                            broadWidgetRetry = true;
+                            const keepRecovering = () => needsWidgetRecovery() && (olderHistoryRetry || !missingWidgetPrefix().length);
+                            scroller = await (reversed ? sweepDownward(scroller, true, keepRecovering) :
+                                sweepUpward(scroller, true, keepRecovering));
+                        }
+                        scroller = await retryOlderWidgetPrefix(scroller);
+                        widgetRetrySteps = scrollSteps - firstPassSteps;
+                        widgetRetryRecovered = state.renderedInterfaces.size - firstPassWidgets;
+                    }
+                    if (retriedWidgetScan) capture();
+                    await revisitPendingImageSources(state.imageBudget, scroller, provider, messageSelector, wait, deadline,
+                        maxScrollSteps - scrollSteps);
                 } finally {
                     // Whatever happened, the reader gets their scroll position back.
                     try {
@@ -4334,15 +6262,86 @@
                 }
             } else {
                 capture();
+                await waitForPendingImageSources(state.imageBudget, container, wait, deadline - now(win));
             }
 
             // The sweep's deadline bounds the sweep. Reading the stored conversation
             // afterwards has budgets of its own: it is what can still complete an
             // export whose sweep ran out of time (issue #41).
             const sweptInTime = !outOfTime();
-            await resolveDeferredMedia(state.messages, state.imageBudget, doc, format, (done, total) => emitProgress({
+            const pageImages = new Map();
+            let mediaMessages = state.messages;
+            if (options.interfacePayload) {
+                for (const [message, images] of state.pageImages) {
+                    const id = providerIds(message.providerMessageId).find(id => options.pageImageRoles.get(id) === message.senderType);
+                    if (id && !pageImages.has(id)) pageImages.set(id, images);
+                }
+                mediaMessages = [...state.renderedInterfaces.values()].map(snapshot => snapshot.message).concat([...pageImages.values()]);
+            }
+            await resolveDeferredMedia(mediaMessages, state.imageBudget, doc, format, (done, total) => emitProgress({
                 ...describe('attachments'), percent: Math.round(100 * done / total), lastPreview: `Image ${done} of ${total}`
-            }));
+            }), state.widgetDebugEntries);
+            if (options.interfacePayload) {
+                try {
+                    const missingWidgetSnapshots = new Map();
+                    for (const id of new Set([...options.interfaceIds, ...reachedWidgetTurns.keys()])) {
+                        if (state.renderedInterfaces.has(id)) continue;
+                        const turn = reachedWidgetTurns.get(id);
+                        const unmatched = unmatchedWidgetTurns.get(id);
+                        const trace = widgetCaptureFailures.get(id);
+                        const reason = trace ? 'Widget capture threw an error' :
+                            turn?.hasWidget ? 'Widget was visible but no snapshot was captured' :
+                                turn ? 'Matching turn was reached but no widget was visible' :
+                                    unmatchedWidgetTurns.has(id) ? 'Message ID was seen but the turn could not be matched' : 'Matching turn was not reached';
+                        const scope = turn?.scope || unmatched?.scope;
+                        missingWidgetSnapshots.set(id, {
+                            reason, markup: turn?.markup || unmatched?.markup, trace,
+                            waitedForWidget: waitedForWidgets.has(id),
+                            reproMarkup: scope ? widgetReproMarkup(scope, `turn-${missingWidgetSnapshots.size + 1}`) : '',
+                            ...(scope && state.widgetDebugEntries && state.redactWidgetDebug === false ?
+                                { debugMarkup: unredactedWidgetMarkup(scope) } : {})
+                        });
+                    }
+                    const conversation = await renderConversationFromPayload(options.interfacePayload, doc, provider, {
+                        ...options,
+                        metadataDeadline: Math.min(options.outerDeadline, now(win) + (options.metadataMaxDuration ?? METADATA_MAX_DURATION)),
+                        renderedInterfaces: state.renderedInterfaces,
+                        pageImages,
+                        missingWidgetSnapshots,
+                        widgetScanStatus: options.scroll === false ? 'disabled' :
+                            !container ? 'no scroll container found' : !sweptInTime ? 'time limit reached' : 'enabled',
+                        widgetScanEvidence: {
+                            selector: messageSelector,
+                            matchedAssistants: inspectedAssistants.size, eligibleAssistants: options.assistantIds.size,
+                            matchedAssistantTurns: matchedAssistantTurns.size,
+                            capturedWidgets: state.renderedInterfaces.size, widgetSample, assistantSample,
+                            fixtureSamples: [...fixtureSamples.values()], scrollSteps, retriedWidgetScan,
+                            viewportHeight: container?.clientHeight, widgetRetrySteps, targetedWidgetRanges,
+                            directlyRevisitedWidgets, widgetLoadingWaits: waitedForWidgets.size,
+                            usableWidgetAnchors, widgetAnchorCount: widgetScrollAnchors.size, broadWidgetRetry,
+                            widgetRecoveryGrace, widgetRetryRecovered,
+                            olderHistoryRetry, olderHistoryLoads, firstScanReachedOlderEdge
+                        }
+                    });
+                    if (conversation) {
+                        conversation.imageReport = copyImageReport(state.imageBudget);
+                        if (!settled || !sweptInTime) conversation.complete = false;
+                        const last = conversation.messages.at(-1);
+                        emitProgress({
+                            ...describe('done'), percent: 100, messages: conversation.messages.length, complete: conversation.complete,
+                            widgetRetrySteps, targetedWidgetRanges, directlyRevisitedWidgets, widgetRecoveryGrace,
+                            widgetLoadingWaits: waitedForWidgets.size,
+                            olderHistoryRetry, olderHistoryLoads, firstScanReachedOlderEdge,
+                            lastSender: last?.sender || '', lastPreview: normalizeWhitespace(last?.content).slice(0, 90)
+                        });
+                        return conversation;
+                    }
+                } catch (error) {
+                    console.warn('[Chat Exporter] Could not merge rendered interfaces with the stored conversation:', error);
+                }
+                return extractConversationFull({ ...options, sourceFromPayload: false,
+                    metadataDeadline: options.outerDeadline, interfacePayload: null, interfaceIds: null });
+            }
             const conversation = buildConversation(doc, provider, options, sortByConversationOrder(state.messages, provider));
             emitProgress({ ...describe('metadata'), percent: 100 });
             try {
@@ -4352,6 +6351,7 @@
                 // private endpoint must never prevent the conversation export.
                 console.warn('[Chat Exporter] Per-message metadata could not be added:', error);
             }
+            conversation.imageReport = copyImageReport(state.imageBudget);
 
             // Turns that were on screen but never became readable, less those the
             // stored conversation has since filled in. Saying so beats handing
@@ -4391,6 +6391,7 @@
             if (!conversation.complete) {
                 console.warn(`[Chat Exporter] Export may be incomplete: ${conversation.messages.length} messages captured, ${missed} turn(s) never finished rendering${sweptInTime ? '' : ', and the sweep ran out of time'}. Keep the tab in the foreground and try again.`);
             }
+            attachWidgetDebug(conversation, format, state);
             return conversation;
         }
 
@@ -4579,15 +6580,19 @@
             const source = conversation.sourceUrl
                 ? `**Source:** [${conversation.sourceLabel}](${conversation.sourceUrl})\n`
                 : `**Source:** ${conversation.sourceLabel}\n`;
+            const imageSummary = imageReportSummary(conversation.imageReport);
             const lines = [
                 `# ${conversation.title}\n`,
                 `**Date:** ${conversation.date}`,
                 source,
+                ...(imageSummary ? [`**Image export:** ${imageSummary}\n`] : []),
                 '---\n'
             ];
             if (conversation.complete === false) {
                 lines.push(`> ${incompleteNotice(conversation)}\n`);
             }
+            const report = widgetDiagnosticReport(conversation);
+            if (report) lines.push('**Widget diagnostic report**\n', '```text', report, '```\n');
 
             conversation.messages.forEach(message => {
                 const timestamp = message.timestamp ? ` · ${message.timestamp}` : '';
@@ -4597,20 +6602,199 @@
             return `${lines.join('\n').trim()}\n`;
         }
 
+        function imageReportSummary(report) {
+            if (!report || report.observed === 0) return '';
+            return `${report.observed} inspected; ${report.embedded} raster images embedded; ` +
+                `${report.sourceLinks} source links (not attached); ` +
+                `${report.unavailable} unavailable; ${report.notExported || 0} not present in exported content; ` +
+                `${report.loadFailures} load failure(s); ${report.captureFailures} capture failure(s)`;
+        }
+
+        function imageDiagnosticReport(conversation, format, bundledImages) {
+            const report = conversation.imageReport || {};
+            const entries = (report.entries || []).filter(entry => entry.outcome !== 'embedded' && entry.outcome !== 'notExported');
+            const grouped = new Map();
+            entries.forEach(entry => {
+                const key = `${entry.outcome || 'unknown'}\n${entry.reason || 'No further detail available.'}`;
+                const group = grouped.get(key) || { outcome: entry.outcome || 'unknown', reason: entry.reason || 'No further detail available.', indexes: [] };
+                group.indexes.push(entry.index);
+                grouped.set(key, group);
+            });
+            return [
+                `Chat Exporter ${conversation.version} · ${conversation.providerLabel} · ${format} · image report`,
+                `Images selected for export: ${(report.observed || 0) - (report.notExported || 0)}`,
+                `Raster images embedded: ${report.embedded || 0}`,
+                ...(bundledImages === null ? [] : [`Packaged raster image files: ${bundledImages}`]),
+                `Source URLs retained (not attached): ${report.sourceLinks || 0}`,
+                `Unavailable: ${report.unavailable || 0}`,
+                `Image candidates discarded during message selection: ${report.notExported || 0}`,
+                `Load failures: ${report.loadFailures || 0}`,
+                `Capture failures: ${report.captureFailures || 0}`,
+                ...(report.lateSources ? [`Image sources recovered after initial capture: ${report.lateSources}`] : []),
+                ...(report.imageRevisitStops ? [`Image retry stops: ${report.imageRevisitStops}. Sources recovered on revisit: ${report.imageSourcesRecoveredOnRevisit}`] : []),
+                ...(report.cdnReadFailures ? [`OpenAI inline CDN images kept as links after the browser could not read their bytes: ${report.cdnReadFailures}`] : []),
+                ...(bundledImages === 0 ? ['No image files were packaged in a Markdown ZIP.'] : []),
+                'Source URLs, image descriptions, and conversation content are omitted from this report.',
+                ...(grouped.size ? ['', 'Non-embedded image outcomes (matching reasons grouped):'] : []),
+                ...[...grouped.values()].map(group => {
+                    const indexes = group.indexes.slice(0, 8).join(', ');
+                    const more = group.indexes.length > 8 ? `, and ${group.indexes.length - 8} more` : '';
+                    return `- ${group.indexes.length} image(s) [${indexes}${more}]: ${group.outcome}; ${group.reason}`;
+                })
+            ].join('\n');
+        }
+
+        function imageFixtureSamples(conversation) {
+            return (conversation.imageReport?.fixtureSamples || []).map(({ index, markup }) =>
+                `<section><h2>Image ${index} DOM (redacted)</h2>${markup}</section>`);
+        }
+
+        function imageDiagnosticFixture(conversation, report) {
+            const samples = imageFixtureSamples(conversation);
+            return [
+                '<!doctype html><html lang="en"><meta charset="utf-8"><title>Redacted image export fixture</title>',
+                '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'">',
+                '<h1>Redacted image export fixture</h1>',
+                '<p>Image sources and text are synthetic. Images recovered from the stored conversation can have no corresponding DOM.</p>',
+                `<pre>${sanitizeHtml(report)}</pre>`, ...samples, '</html>'
+            ].join('\n');
+        }
+
         function incompleteNotice(conversation) {
             return 'Chat Exporter: this export may be incomplete.' +
+                (conversation.missingWidgetSnapshots?.length ?
+                    ` ${conversation.missingWidgetSnapshots.length} widget snapshot(s) could not be captured. See the widget diagnostic report.` : '') +
                 (conversation.unresolvedReports ? ` ${conversation.unresolvedReports} Deep Research report(s) could not be recovered.` : '') +
                 (conversation.invalidPayload ? ' The stored conversation branch could not be validated; only the page was captured.' : '') +
                 (conversation.unfinishedMessages ? ' A response was unfinished in the stored conversation.' : '') +
                 ' Compare it with the original conversation before relying on it.';
         }
 
+        function widgetDiagnosticReport(conversation, format = 'markdown') {
+            const missing = conversation.missingWidgetSnapshots;
+            if (!missing?.length) return '';
+            const scan = conversation.widgetScanEvidence;
+            const recovery = conversation.widgetRecoverySummary || {};
+            const snapshots = scan.capturedWidgets;
+            return [
+                `Chat Exporter ${conversation.version} · ${conversation.providerLabel} · ${format}`,
+                `Messages exported: ${conversation.messages.length} of ${conversation.expectedMessages}`,
+                `Payload message coverage: ${conversation.unreachedMessages === 0 && !conversation.unfinishedMessages && !conversation.unresolvedReports ? 'complete' : 'incomplete'}; ${conversation.unreachedMessages} messages unreached; unfinished response: ${conversation.unfinishedMessages ? 'yes' : 'no'}; unresolved reports: ${conversation.unresolvedReports}`,
+                ...(conversation.imageReport?.observed ? [`Image export: ${imageReportSummary(conversation.imageReport)}`] : []),
+                `Scroll scan: ${conversation.widgetScanStatus}`,
+                `Scroll steps: ${scan.scrollSteps}; viewport height: ${scan.viewportHeight === undefined ? 'unknown' : `${scan.viewportHeight} px`}; widget retry pass: ${scan.retriedWidgetScan ? 'yes' : 'no'}`,
+                ...(scan.retriedWidgetScan ? [
+                    `Widget retry steps: ${scan.widgetRetrySteps}; targeted ranges visited: ${scan.targetedWidgetRanges}; widget snapshots recovered on retry: ${scan.widgetRetryRecovered}; widget loading waits: ${scan.widgetLoadingWaits}`
+                ] : []),
+                ...(scan.retriedWidgetScan ? [
+                    `Widget anchors: ${scan.usableWidgetAnchors} usable of ${scan.widgetAnchorCount}; known turns revisited directly: ${scan.directlyRevisitedWidgets}; broad retry: ${scan.broadWidgetRetry ? 'yes' : 'no'}`
+                ] : []),
+                ...(scan.retriedWidgetScan ? [
+                    `Older history: first scan reached the older edge ${scan.firstScanReachedOlderEdge ? 'yes' : 'no'}; resumed towards older turns ${scan.olderHistoryRetry ? 'yes' : 'no'}; progress signals observed: ${scan.olderHistoryLoads}`
+                ] : []),
+                ...(scan.widgetRecoveryGrace ? [`Extra time for productive widget recovery: ${scan.widgetRecoveryGrace / 1000}s`] : []),
+                `DOM selector: ${scan.selector || '(none matched)'}`,
+                `Assistant turns matched by widget DOM scan: ${scan.matchedAssistantTurns ?? scan.matchedAssistants} of ${scan.eligibleAssistants}`,
+                `Widget snapshot coverage: ${missing.length ? 'incomplete' : 'complete'}; ${snapshots} ${snapshots === 1 ? 'snapshot' : 'snapshots'} captured; ${missing.length} known ${missing.length === 1 ? 'snapshot' : 'snapshots'} missing`,
+                `Widget content sources: DOM snapshots ${recovery.domSnapshot || 0}; stored interface source ${recovery.storedInterfaceSource || 0}; stored fallback ${recovery.storedFallback || 0}; unavailable ${recovery.unavailable || 0}`,
+                ...(scan.metadataOnly ? [`Metadata-only records excluded from widget coverage: ${scan.metadataOnly} (no final reply or recoverable widget source)`] : []),
+                `Missing widget snapshots: ${missing.length}`,
+                ...missing.flatMap(({ branchPosition, messageNumber, reason, metadataKeys, hasFallback, sourceLength, hasInterfaceSource, recoverySource, markup, trace, waitedForWidget }) => [
+                    `- Stored branch position ${branchPosition}${messageNumber ? ` (exported message ${messageNumber})` : ''}: ${reason}.`,
+                    `  Payload: ${metadataKeys.join(', ') || 'no widget metadata key'}; fallback ${hasFallback ? 'present' : 'absent'}; ${sourceLength} source characters; interface markup ${hasInterfaceSource ? 'detected' : 'not detected'}.`,
+                    `  Widget content source used: ${recoverySource}.`,
+                    ...(messageNumber ? [] : ['  This stored record had no standalone message in the export.']),
+                    ...(waitedForWidget ? ['  Targeted retry waited for this widget in the viewport.'] : []),
+                    ...(trace ? [`  Capture trace (file paths and error text omitted): ${trace}`] : []),
+                    markup ? `  Redacted DOM: ${markup}` : '  DOM: no matching element available to capture.'
+                ]),
+                ...(scan.widgetSample ? ['', `Reference widget DOM from the same scan (redacted): ${scan.widgetSample}`] :
+                    scan.assistantSample ? ['', `Reference assistant turn from the same scan (redacted): ${scan.assistantSample}`] : []),
+                '', 'For reproduction, attach the redacted HTML fixture from the export dialog.'
+            ].join('\n');
+        }
+
+        function missingWidgetExamples(conversation, unredacted = false) {
+            return (conversation.missingWidgetSnapshots || []).flatMap(issue => {
+                if (unredacted) {
+                    const blocks = [
+                        ['Captured DOM', issue.debugMarkup], ['Stored widget source', issue.debugSource],
+                        ['Full exported turn', issue.debugTurnOutput]
+                    ].filter(([, content]) => content).map(([label, content]) => `<h3>${label}</h3><pre>${sanitizeHtml(content)}</pre>`);
+                    return blocks.length ? [`<section><h2>Stored branch position ${issue.branchPosition}</h2>${blocks.join('')}</section>`] : [];
+                }
+                const dom = issue.reproMarkup ? `<h3>Captured DOM</h3>${issue.reproMarkup}` : '';
+                const source = issue.reproSource ? `<h3>Stored widget source</h3><pre>${sanitizeHtml(issue.reproSource)}</pre>` : '';
+                return dom || source ? [`<section><h2>Stored branch position ${issue.branchPosition}</h2>${dom}${source}</section>`] : [];
+            });
+        }
+
+        function widgetDiagnosticFixture(conversation) {
+            const examples = missingWidgetExamples(conversation);
+            const samples = conversation.widgetScanEvidence.fixtureSamples.map((sample, index) =>
+                `<section><h2>Reference widget ${index + 1}</h2>${sample}</section>`);
+            return [
+                '<!doctype html><html lang="en"><meta charset="utf-8"><title>Redacted widget export fixture</title>',
+                '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'">',
+                '<h1>Redacted widget export fixture</h1>',
+                '<p>Text, control values, and media are synthetic. Recognized layout styles and component attributes are preserved. Large trees may be truncated.</p>',
+                `<pre>${sanitizeHtml(widgetDiagnosticReport(conversation))}</pre>`,
+                ...examples, ...samples, ...imageFixtureSamples(conversation), '</html>'
+            ].join('\n');
+        }
+
+        function widgetDebugArtifacts(conversation, format) {
+            const unredacted = conversation.widgetDebugRedacted === false;
+            const missing = widgetDiagnosticReport(conversation, format);
+            const turns = conversation.widgetDebug.map(({ branchPosition, messageNumber, widgets, source, turnOutput }, index) => {
+                const label = branchPosition ? `Stored branch position ${branchPosition}` :
+                    messageNumber ? `Exported message ${messageNumber}` : `Observed turn ${index + 1}`;
+                return { label: branchPosition && messageNumber ? `${label} (exported message ${messageNumber})` : label, widgets, source, turnOutput };
+            });
+            const count = turns.reduce((total, { widgets }) => total + widgets.length, 0);
+            const describeWidget = ({ components, rules, output }, index) => {
+                const display = output === undefined ? 'No separate widget output recorded' : !output ? 'No visible output' :
+                    rules.length ? rules.join(', ') : 'Content exported';
+                return `Widget ${index + 1} (${components.join(', ')}) · ${display}`;
+            };
+            const report = [
+                `Chat Exporter ${conversation.version} · ChatGPT · ${format} · widget debug`,
+                `Fixture redaction: ${unredacted ? 'disabled · contains private content' : 'enabled'}`,
+                `Export status: ${conversation.complete === false ? 'incomplete' : 'complete'}`,
+                `Widgets observed: ${count} in ${turns.length} turn(s)`,
+                ...(conversation.imageReport?.observed ? [`Image export: ${imageReportSummary(conversation.imageReport)}`] : []),
+                ...turns.flatMap(({ label, widgets }) => [label, ...widgets.map((widget, index) => `- ${describeWidget(widget, index)}`)]),
+                ...(missing ? ['', missing] : []),
+                '', 'The HTML fixture shows each observed widget alongside its export output.'
+            ].join('\n');
+            const preview = (label, content) => `<div><h4>${label}</h4><pre>${sanitizeHtml(content || '(empty)')}</pre></div>`;
+            const sections = turns.map(({ label, widgets, source, turnOutput }) => `<section><h2>${label}</h2>` +
+                (source ? preview('Stored widget source for this turn', source) : '') + widgets.map((widget, index) =>
+                `<article><h3>${sanitizeHtml(describeWidget(widget, index))}</h3><div class="comparison">${preview('ChatGPT widget DOM', widget.markup)}` +
+                `${preview('Widget output', widget.output ?? '(No separate widget output recorded. See the exported turn below when available.)')}</div></article>`
+            ).join('\n') + (turnOutput === undefined ? '' :
+                `<details><summary>Full exported turn</summary><pre>${sanitizeHtml(turnOutput)}</pre></details>`) + '</section>');
+            return { report, fixture: [
+                '<!doctype html><html lang="en"><meta charset="utf-8"><title>Chat Exporter widget debug</title>',
+                '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">',
+                '<style>body{margin:2rem auto;padding:0 1rem;max-width:90rem;font:16px/1.5 system-ui}.comparison{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}pre{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid #9996;padding:.75rem}section{margin-block:2rem}@media(max-width:700px){.comparison{grid-template-columns:1fr}}</style>',
+                '<h1>Chat Exporter widget debug</h1>',
+                '<p>Widget output comes from the same serialization pass as the export. ' + (unredacted
+                    ? '<strong>This private fixture contains original conversation content, identifiers, and media URLs.</strong>'
+                    : 'Text and media are redacted. Large sections may be truncated.') + '</p>',
+                `<pre>${sanitizeHtml(report)}</pre>`, ...sections, ...missingWidgetExamples(conversation, unredacted),
+                ...imageFixtureSamples(conversation), '</html>'
+            ].join('\n') };
+        }
+
         function renderHtmlDocument(conversation, options = {}) {
             const isPdf = options.format === 'pdf';
+            const report = widgetDiagnosticReport(conversation, options.format);
             const source = sanitizeHtml(conversation.sourceUrl);
             const sourceMarkup = source
                 ? `<a href="${source}">${sanitizeHtml(conversation.sourceLabel)}</a>`
                 : sanitizeHtml(conversation.sourceLabel);
+            const imageSummary = imageReportSummary(conversation.imageReport);
             const title = sanitizeHtml(conversation.title);
             const messages = conversation.messages.map(message => {
                 const senderClass = message.senderType === 'user' ? 'user' : 'assistant';
@@ -4675,6 +6859,40 @@
             }
             .message.user {
                 background: #eaf4ff;
+            }
+            .widget-grid {
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(min(100%, max(10rem, (100% + .75rem) / var(--widget-columns) - .75rem)), 1fr));
+                gap: .75rem;
+                margin-block: .75rem;
+            }
+            .widget-grid-item {
+                min-width: 0;
+                overflow-wrap: anywhere;
+                border: 1px solid #e4e7ec;
+                border-radius: .5rem;
+                padding: .5rem;
+                break-inside: avoid;
+            }
+            .widget-grid-full {
+                grid-column: 1 / -1;
+            }
+            .widget-chart td {
+                width: 50%;
+            }
+            .widget-chart-bars {
+                display: flex;
+                gap: 2px;
+                height: .6rem;
+                margin-top: .25rem;
+                background: #e5e7eb;
+                border-radius: .2rem;
+                overflow: hidden;
+                print-color-adjust: exact;
+                -webkit-print-color-adjust: exact;
+            }
+            .widget-chart-bars > span {
+                border-radius: .2rem;
             }
             .sender {
                 font-weight: 700;
@@ -4752,12 +6970,14 @@
     <body>
         ${pdfInstructions}
         ${conversation.complete === false ? `<p class="instructions">${sanitizeHtml(incompleteNotice(conversation))}</p>` : ''}
+        ${report ? `<details><summary>Widget diagnostic report</summary><pre>${sanitizeHtml(report)}</pre></details>` : ''}
         <div class="header">
             <h1>${title}</h1>
             <div class="metadata">
                 <div><strong>Date:</strong> ${sanitizeHtml(conversation.date)}</div>
                 <div><strong>Source:</strong> ${sourceMarkup}</div>
                 <div><strong>Messages:</strong> ${conversation.messages.length}</div>
+                ${imageSummary ? `<div><strong>Image export:</strong> ${sanitizeHtml(imageSummary)}</div>` : ''}
             </div>
         </div>
         <div class="conversation">${messages}
@@ -4851,7 +7071,7 @@
             const decode = win?.atob?.bind(win) || (typeof atob === 'function' ? atob : null);
             if (!decode) return { content, images };
 
-            const tokens = /^([ \t>]*)(`{3,}|~{3,})([^\n]*)(?:\n|$)|(`+)|(!\[)|<(\/?)(small|pre|code)\b[^<>\n]*>/gmi;
+            const tokens = /^([ \t>]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)*)(`{3,}|~{3,})([^\n]*)(?:\n|$)|(`+)|(!\[)|<(\/?)(small|pre|code)\b[^<>\n]*>|(<img\b[^<>\n]*>)/gmi;
             const html = [];
             const parts = [];
             let fence = null;
@@ -4862,9 +7082,27 @@
                 while (offset > 0 && content[--offset] === '\\') slashes++;
                 return slashes % 2 === 1;
             };
+            const bundleSource = normalized => {
+                if (!isSafeEmbeddedImageSource(normalized, Infinity)) return null;
+                let image = bySource.get(normalized);
+                if (image) return image;
+                try {
+                    const binary = decode(normalized.slice(normalized.indexOf(',') + 1));
+                    const data = new Uint8Array(binary.length);
+                    for (let i = 0; i < binary.length; i++) data[i] = binary.charCodeAt(i);
+                    const subtype = /^data:image\/([^;]+)/i.exec(normalized)[1].toLowerCase();
+                    const extension = /^jpe?g$/.test(subtype) ? 'jpg' : subtype;
+                    image = { path: 'images/image-' + String(images.length + 1).padStart(3, '0') + '.' + extension, data };
+                    images.push(image);
+                    bySource.set(normalized, image);
+                    return image;
+                } catch (error) {
+                    return null;
+                }
+            };
             let token;
             while ((token = tokens.exec(content))) {
-                const [, indentation, fenceRun, info, ticks, imageStart, closingTag, tag] = token;
+                const [, indentation, fenceRun, info, ticks, imageStart, closingTag, tag, imageTag] = token;
                 const offset = token.index;
                 if (offset < inlineEnd) continue;
                 if (tag) {
@@ -4874,15 +7112,39 @@
                     }
                     continue;
                 }
+                if (imageTag) {
+                    if (fence || html.length || escaped(offset)) continue;
+                    const sourceAttribute = /\bsrc\s*=\s*(["'])(.*?)\1/i.exec(imageTag);
+                    if (!sourceAttribute) continue;
+                    const source = sourceAttribute[2];
+                    const normalizedSource = source.replace(/\s/g, '').replace(/&amp;/g, '&');
+                    const image = bundleSource(normalizedSource);
+                    if (!image) continue;
+                    const sourceStart = offset + sourceAttribute.index + sourceAttribute[0].indexOf(source);
+                    parts.push(content.slice(written, sourceStart), image.path);
+                    written = sourceStart + source.length;
+                    continue;
+                }
                 // Reasoning recaps are raw HTML with <br> line breaks. Their literal
                 // backticks must not open a Markdown fence over subsequent turns.
                 if (html.length) continue;
                 if (fenceRun) {
                     const indent = indentation.replace(/> ?/g, '').replace(/\t/g, '    ');
-                    if (indent.length <= 3) {
-                        if (fence) {
-                            if (fenceRun[0] === fence[0] && fenceRun.length >= fence.length && !info.trim()) fence = null;
-                        } else if (fenceRun[0] !== '`' || !info.includes('`')) fence = fenceRun;
+                    const listMarker = Boolean(indent.trim());
+                    if (fence) {
+                        if (!listMarker && indent.length >= fence.indent && indent.length <= fence.indent + 3 && fenceRun[0] === fence.run[0] &&
+                            fenceRun.length >= fence.run.length && !info.trim()) fence = null;
+                    } else if (fenceRun[0] !== '`' || !info.includes('`')) {
+                        // A widget can start its fence on the list marker or on a
+                        // later, deeply indented line. Require a matching close for
+                        // deeply indented openers so prose cannot consume the rest.
+                        const nested = listMarker || indent.length > 3;
+                        if (!listMarker && nested) {
+                            const closing = new RegExp('\n' + indent + fenceRun + '[ \\t]*(?=\\r?\\n|$)', 'g');
+                            closing.lastIndex = tokens.lastIndex - 1;
+                            if (!closing.test(content)) continue;
+                        }
+                        fence = { run: fenceRun, indent: nested ? indent.length : 0 };
                     }
                     continue;
                 }
@@ -5023,6 +7285,157 @@
             }
         }
 
+        function showWidgetDiagnostic(doc, report, notice, fixture, { debug = false, unredacted = false } = {}) {
+            const dialog = doc.createElement('dialog');
+            if (typeof dialog.showModal !== 'function') return false;
+            dialog.setAttribute('data-chat-exporter-ui', '');
+            dialog.setAttribute('aria-label', 'Widget diagnostic report');
+            dialog.style.cssText = 'box-sizing:border-box;width:min(760px,94vw);max-height:90vh;padding:24px;' +
+                'border:1px solid #d97706;border-top:6px solid #d97706;border-radius:12px;' +
+                'background:#fff;color:#161616;box-shadow:0 12px 48px #0006;font:15px/1.5 system-ui,sans-serif';
+
+            const heading = doc.createElement('h2');
+            heading.textContent = debug ? 'Widget debug report' : 'Export incomplete';
+            heading.style.cssText = 'font:700 24px/1.2 system-ui,sans-serif;margin:0 0 12px;color:#92400e';
+            const explanation = doc.createElement('p');
+            explanation.textContent = debug ? notice : notice + ' Copy the diagnostic report into your bug report.';
+            explanation.style.margin = '0 0 16px';
+            const field = doc.createElement('textarea');
+            field.setAttribute('aria-label', 'Widget diagnostic report text');
+            field.readOnly = true;
+            field.rows = 10;
+            field.cols = 64;
+            field.style.cssText = 'box-sizing:border-box;display:block;width:100%;padding:12px;border:1px solid #a3a3a3;' +
+                'border-radius:8px;background:#f5f5f5;color:#161616;font:13px/1.45 monospace;resize:vertical';
+            field.value = report;
+
+            const actions = doc.createElement('div');
+            actions.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-top:16px';
+            const copy = doc.createElement('button');
+            copy.textContent = 'Copy report';
+            copy.style.cssText = 'padding:8px 14px;border:1px solid #78350f;border-radius:7px;background:#92400e;color:#fff;font-weight:600;cursor:pointer';
+            const close = doc.createElement('button');
+            close.textContent = 'Close';
+            close.style.cssText = 'padding:8px 14px;border:1px solid #a3a3a3;border-radius:7px;background:#fff;color:#161616;cursor:pointer';
+            const status = doc.createElement('span');
+            status.setAttribute('role', 'status');
+            const download = doc.createElement('button');
+            download.textContent = unredacted ? 'Download unredacted HTML fixture' : 'Download redacted HTML fixture';
+            download.style.cssText = close.style.cssText;
+            const filename = unredacted ? 'chat-exporter-widget-debug-private.html' :
+                debug ? 'chat-exporter-widget-debug.html' : 'chat-exporter-widget-fixture.html';
+            download.addEventListener('click', () => downloadFile(doc, fixture, filename, 'text/html;charset=utf-8'));
+            copy.addEventListener('click', async () => {
+                try {
+                    await doc.defaultView.navigator.clipboard.writeText(report);
+                    status.textContent = ' Report copied.';
+                } catch (error) {
+                    field.focus();
+                    field.select();
+                    status.textContent = ' Report selected. Use your keyboard shortcut to copy it.';
+                }
+            });
+            close.addEventListener('click', () => dialog.close());
+            dialog.addEventListener('close', () => dialog.remove(), { once: true });
+
+            actions.append(copy, download, close, status);
+            dialog.append(heading, explanation, field, actions);
+            doc.body.append(dialog);
+            dialog.showModal();
+            return true;
+        }
+
+        function showImageDiagnostic(doc, imageReport, bundledImageCount, report, sanitizedFixture) {
+            const dialog = doc.createElement('dialog');
+            if (typeof dialog.showModal !== 'function') return false;
+            const missing = imageReport.unavailable > 0;
+            const title = missing ? 'Some images are missing' : 'Export ready';
+            const accent = missing ? '#b45309' : '#1d4ed8';
+            dialog.setAttribute('data-chat-exporter-ui', '');
+            dialog.setAttribute('aria-label', title);
+            dialog.style.cssText = 'box-sizing:border-box;width:min(620px,94vw);max-height:90vh;padding:24px;' +
+                `border:1px solid #d4d4d4;border-top:5px solid ${accent};border-radius:12px;` +
+                'background:#fff;color:#161616;box-shadow:0 12px 48px #0006;font:15px/1.5 system-ui,sans-serif';
+
+            const heading = doc.createElement('h2');
+            heading.textContent = title;
+            heading.style.cssText = 'font:700 24px/1.2 system-ui,sans-serif;margin:0 0 16px';
+
+            const counts = doc.createElement('dl');
+            counts.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,90px),1fr));gap:8px;margin:0 0 12px';
+            const included = bundledImageCount === null ? ['Embedded images', imageReport.embedded] :
+                ['Packaged image files', bundledImageCount];
+            for (const [label, count] of [included, ['Linked images', imageReport.sourceLinks], ['Missing images', imageReport.unavailable]]) {
+                const stat = doc.createElement('div');
+                stat.style.cssText = 'display:flex;flex-direction:column;justify-content:space-between;' +
+                    'padding:10px 12px;border:1px solid #e5e5e5;border-radius:8px;background:#fafafa';
+                const term = doc.createElement('dt');
+                term.textContent = label;
+                term.style.cssText = 'font-size:13px;color:#474747';
+                const value = doc.createElement('dd');
+                value.textContent = String(count);
+                value.style.cssText = 'margin:2px 0 0;font-size:23px;font-weight:650;line-height:1.2';
+                stat.append(term, value);
+                counts.append(stat);
+            }
+            dialog.append(heading, counts);
+            if (imageReport.sourceLinks > 0) {
+                const explanation = doc.createElement('p');
+                explanation.textContent = 'Linked images stay in the export and load when you’re online and their source links are still valid.';
+                explanation.style.cssText = 'margin:0 0 12px';
+                dialog.append(explanation);
+            }
+
+            const details = doc.createElement('details');
+            const summary = doc.createElement('summary');
+            summary.textContent = 'Technical details';
+            summary.style.cssText = 'cursor:pointer;font-weight:600';
+            const field = doc.createElement('textarea');
+            field.setAttribute('aria-label', 'Image export diagnostic details');
+            field.readOnly = true;
+            field.rows = 10;
+            field.style.cssText = 'box-sizing:border-box;display:block;width:100%;margin-top:8px;padding:12px;border:1px solid #a3a3a3;' +
+                'border-radius:8px;background:#f5f5f5;color:#161616;font:13px/1.45 monospace;resize:vertical';
+            field.value = report;
+
+            const actions = doc.createElement('div');
+            actions.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px';
+            const secondaryButton = 'padding:8px 12px;border:1px solid #a3a3a3;border-radius:7px;background:#fff;color:#161616;cursor:pointer';
+            const copy = doc.createElement('button');
+            copy.textContent = 'Copy report';
+            copy.style.cssText = secondaryButton;
+            const close = doc.createElement('button');
+            close.textContent = 'Done';
+            close.autofocus = true;
+            close.style.cssText = 'display:block;margin:16px 0 0 auto;padding:8px 16px;border:0;border-radius:7px;' +
+                `background:${accent};color:#fff;font-weight:600;cursor:pointer`;
+            const status = doc.createElement('span');
+            status.setAttribute('role', 'status');
+            const download = doc.createElement('button');
+            download.textContent = 'Download redacted HTML fixture';
+            download.style.cssText = secondaryButton;
+            download.addEventListener('click', () => downloadFile(doc, sanitizedFixture,
+                'chat-exporter-image-diagnostic-fixture.html', 'text/html;charset=utf-8'));
+            copy.addEventListener('click', async () => {
+                try {
+                    await doc.defaultView.navigator.clipboard.writeText(report);
+                    status.textContent = ' Report copied.';
+                } catch (error) {
+                    field.focus();
+                    field.select();
+                    status.textContent = ' Report selected. Use your keyboard shortcut to copy it.';
+                }
+            });
+            close.addEventListener('click', () => dialog.close());
+            dialog.addEventListener('close', () => dialog.remove(), { once: true });
+            actions.append(copy, download, status);
+            details.append(summary, field, actions);
+            dialog.append(details, close);
+            doc.body.append(dialog);
+            dialog.showModal();
+            return true;
+        }
+
         function finishExport(doc, conversation, format, options) {
             if (conversation.messages.length === 0) {
                 const message = 'No messages found. The page structure may have changed.';
@@ -5037,8 +7450,10 @@
             let downloadContent = content;
             let mimeType = mimeFor(format);
             let files = [];
+            let bundledImageCount = null;
             if (format === 'markdown' && options.bundleImages !== false) {
                 const bundle = bundleMarkdownImages(content, doc);
+                bundledImageCount = bundle.images.length;
                 if (bundle.images.length) {
                     content = bundle.content;
                     // Custom names must not introduce paths into the archive.
@@ -5063,20 +7478,44 @@
 
             // A short file that looks whole is worse than a warning: say so, once,
             // where the reader will see it.
-            if (conversation.complete === false && options.notify !== false) {
+            const widgetDebug = conversation.widgetDebug ? widgetDebugArtifacts(conversation, format) : null;
+            const imageReport = conversation.imageReport;
+            const hasImageIssues = Boolean(imageReport && (imageReport.sourceLinks || imageReport.unavailable));
+            if (hasImageIssues) {
+                const report = imageDiagnosticReport(conversation, format, bundledImageCount);
+                console.warn(`[Chat Exporter] Image export report:\n${report}`);
+                if (options.notify !== false && !widgetDebug && conversation.complete !== false) {
+                    showImageDiagnostic(doc, imageReport, bundledImageCount, report, imageDiagnosticFixture(conversation, report));
+                }
+            }
+            if (widgetDebug && options.notify !== false) {
+                const unredacted = conversation.widgetDebugRedacted === false;
+                const notice = (conversation.complete === false ? `${incompleteNotice(conversation)} ` : '') +
+                    (unredacted ? 'The unredacted fixture contains private conversation content, identifiers, and media URLs.' :
+                        'Download the redacted fixture to compare widget source and export output.');
+                if (!showWidgetDiagnostic(doc, widgetDebug.report, notice, widgetDebug.fixture, { debug: true, unredacted })) {
+                    console.info(widgetDebug.report);
+                }
+            } else if (conversation.complete === false && options.notify !== false) {
                 const win = getWindow(doc);
-                const message = `Chat Exporter: this export may be incomplete — ${conversation.messages.length} messages captured` +
-                    (conversation.expectedMessages ? ` of ${conversation.expectedMessages} in the conversation` : '') +
-                    (conversation.missedMessages ? `, ${conversation.missedMessages} turn(s) never finished rendering` : '') +
-                    (conversation.unreachedMessages ? `, ${conversation.unreachedMessages} never reached by the scroll sweep` : '') +
-                    (conversation.unresolvedReports ? `, ${conversation.unresolvedReports} Deep Research report(s) unavailable` : '') +
-                    (conversation.recoveredMessages ? `, ${conversation.recoveredMessages} recovered from ChatGPT's record` : '') +
-                    '.\n\nKeep the ChatGPT tab in the foreground while exporting, then try again' +
-                    (conversation.unreachedMessages ? ' with a larger maxDuration' : '') + '.';
-                if (typeof win?.alert === 'function') win.alert(message);
+                const report = widgetDiagnosticReport(conversation, format);
+                if (report) {
+                    const notice = incompleteNotice(conversation);
+                    if (!showWidgetDiagnostic(doc, report, notice, widgetDiagnosticFixture(conversation)) && typeof win?.alert === 'function') win.alert(notice);
+                } else {
+                    const message = `Chat Exporter: this export may be incomplete — ${conversation.messages.length} messages captured` +
+                        (conversation.expectedMessages ? ` of ${conversation.expectedMessages} in the conversation` : '') +
+                        (conversation.missedMessages ? `, ${conversation.missedMessages} turn(s) never finished rendering` : '') +
+                        (conversation.unreachedMessages ? `, ${conversation.unreachedMessages} never reached by the scroll sweep` : '') +
+                        (conversation.unresolvedReports ? `, ${conversation.unresolvedReports} Deep Research report(s) unavailable` : '') +
+                        (conversation.recoveredMessages ? `, ${conversation.recoveredMessages} recovered from ChatGPT's record` : '') +
+                        '.\n\nKeep the ChatGPT tab in the foreground while exporting, then try again' +
+                        (conversation.unreachedMessages ? ' with a larger maxDuration' : '') + '.';
+                    if (typeof win?.alert === 'function') win.alert(message);
+                }
             }
 
-            return { conversation, content, filename, files };
+            return { conversation, content, filename, files, ...(widgetDebug ? { widgetDebug } : {}) };
         }
 
         function exportConversation(options = {}) {
@@ -5125,6 +7564,8 @@
                 tableToHtml,
                 collectCitations,
                 findScrollContainer,
+                orderedWidgetAnchors,
+                widgetRecoveryRanges,
                 messageKey,
                 bundleMarkdownImages,
                 createZip
