@@ -5455,6 +5455,8 @@
             // Prefer the container shared by the most mounted turns.
             let container = null;
             let bestCoverage = -1;
+            let hiddenContainer = null;
+            let hiddenCoverage = 0;
             for (const [node, count] of coverage) {
                 const timeline = timelines.has(node);
                 if (node.clientHeight <= 0 || node.scrollHeight - node.clientHeight <= (timeline ? 0 : 10)) continue;
@@ -5465,15 +5467,20 @@
                 } catch (error) {
                     // The dimensions still identify a scrollable-looking element.
                 }
-                // A marked timeline can scroll through scrollTop even when its
-                // CSS hides overflow. Clipping does not provide that scroll range.
+                // Some ChatGPT layouts hide overflow on the transcript without
+                // marking it as a timeline. Consider it only if the usual
+                // scrollers are absent and it contains mounted messages.
+                if (provider.id === 'chatgpt' && !timeline && overflowY === 'hidden' && count > hiddenCoverage) {
+                    hiddenContainer = node;
+                    hiddenCoverage = count;
+                }
                 if (overflowY && !['auto', 'scroll', 'overlay'].includes(overflowY) && !(timeline && overflowY === 'hidden')) continue;
                 container = node;
                 bestCoverage = count;
             }
             if (container) return container;
 
-            return root && root.scrollHeight > root.clientHeight + 10 ? root : null;
+            return root && root.scrollHeight > root.clientHeight + 10 ? root : hiddenContainer;
         }
 
         // End after a quiet interval, or the ceiling if a cold loader has not

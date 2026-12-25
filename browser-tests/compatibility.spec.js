@@ -775,7 +775,8 @@ test('signed-in ChatGPT: a sweep reads a column-reverse transcript from its olde
     expect(errors).toEqual([]);
 });
 
-for (const scenario of ['a pinned message outside the timeline', 'a programmatically scrolling timeline', 'a delayed scroll viewport']) {
+for (const scenario of ['a pinned message outside the timeline', 'a programmatically scrolling timeline',
+    'an unmarked programmatically scrolling timeline', 'a delayed scroll viewport']) {
     test(`widget export finds the conversation scroller with ${scenario}`, async ({ page }) => {
         const total = 8;
         const payload = conversation(total);
@@ -787,6 +788,9 @@ for (const scenario of ['a pinned message outside the timeline', 'a programmatic
             html = html.replace('<main>', '<aside><div data-message-author-role="user">Pinned preview</div></aside><main>');
         } else {
             html = html.replace('overflow-y:auto', scenario === 'a delayed scroll viewport' ? 'overflow-y:clip' : 'overflow-y:hidden');
+        }
+        if (scenario === 'an unmarked programmatically scrolling timeline') {
+            html = html.replace(' data-app-action-timeline-scroll', '');
         }
         const errors = await mount(page, { html, payload });
         const result = await page.evaluate(async delayed => {
