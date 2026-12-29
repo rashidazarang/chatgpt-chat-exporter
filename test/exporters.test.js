@@ -3808,7 +3808,7 @@ test('ZIP flags missing inline bytes without saving signed URLs or retrying remo
     win.fetch = (...args) => { urls.push(args[0]); return fetch(...args); };
     const result = await engine.exportConversationFull({ ...options, format: 'zip' });
     assert.equal(result.missingFiles.length, 1);
-    assert.equal(urls.some(url => String(url).includes('example.org')), false);
+    assert.equal(urls.some(url => new URL(url, options.document.baseURI).hostname === 'example.org'), false);
     assert.match(result.content, /\[Image: Map\]/);
     assert.doesNotMatch(result.content, /private-value/);
     assert.equal(JSON.parse(result.files.find(item => item.path === 'conversation.json').data).complete, false);

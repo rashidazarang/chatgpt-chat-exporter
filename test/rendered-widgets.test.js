@@ -18,6 +18,16 @@ function page(t, markup, source = '', metadata = {}) {
 
 const turn = body => '<div data-message-author-role="assistant" data-message-id="reply">' + body + '</div>';
 
+test('unterminated SVG comments and attributes stop without repeated scanning', { timeout: 3000 }, async t => {
+    const images = ['<!--'.repeat(48000), '<![CDATA['.repeat(21000), '<svg width="' + " y='q".repeat(35000) + '>'];
+    const body = images.map(xml => '<img alt="Chart" src="data:image/svg+xml,' + encodeURIComponent(xml) + '">').join('');
+    const options = page(t, turn('<div data-d-component="card">' + body + '</div>'), 'Original');
+    const result = await engine.exportConversationFull({ ...options, format: 'zip' });
+    assert.match(result.content, /Original/);
+    assert.doesNotMatch(result.content, /data:image\/svg|CDATA/);
+    assert.equal(result.missingFiles.length, 3);
+});
+
 test('widget bookkeeping never removes repeated code blocks, even beside a genuine citation', async t => {
     const code = '```sql\n  select 42;\n```';
     const marker = '\ue200cite\ue202search1\ue201';

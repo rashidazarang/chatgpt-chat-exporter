@@ -1316,8 +1316,22 @@
             let drawable = false;
             let hasShape = false;
             let text = '';
-            for (const [token] of xml.matchAll(/<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<[^<>]*>|[^<]+/g)) {
+            // Consume each token once. An unterminated comment, CDATA section
+            // or attribute must not restart a scan at every possible opener.
+            let cursor = 0;
+            while (cursor < xml.length) {
                 if (++count > 6000 || stack.length > 40) return {};
+                const start = cursor;
+                if (xml[start] === '<') {
+                    const endTag = xml.startsWith('<!--', start) ? '-->' : xml.startsWith('<![CDATA[', start) ? ']]>' : '>';
+                    const end = xml.indexOf(endTag, start + 1);
+                    if (end === -1) return {};
+                    cursor = end + endTag.length;
+                } else {
+                    const next = xml.indexOf('<', start);
+                    cursor = next === -1 ? xml.length : next;
+                }
+                const token = xml.slice(start, cursor);
                 if (token.startsWith('<!--')) continue;
                 const raw = token.startsWith('<![CDATA[');
                 if (raw || !token.startsWith('<')) {
@@ -1348,7 +1362,15 @@
                 const empty = token.endsWith('/>');
                 if (tags.has(name) && stack.every(item => tags.has(item))) {
                     const values = new Map();
-                    for (const [, key, , value] of token.matchAll(/\s([\w:-]+)\s*=\s*(["'])(.*?)\2/gs)) {
+                    const attribute = /\s+([\w:-]+)\s*=\s*(["'])/y;
+                    attribute.lastIndex = tag[0].length;
+                    let match;
+                    while ((match = attribute.exec(token))) {
+                        const key = match[1];
+                        const end = token.indexOf(match[2], attribute.lastIndex);
+                        if (end < 0) return {};
+                        const value = token.slice(attribute.lastIndex, end);
+                        attribute.lastIndex = end + 1;
                         if (!attrs.has(key) || !/^[a-z0-9\s+(),.%#-]+$/i.test(value) || /url\s*\(/i.test(value)) continue;
                         values.set(key, value);
                     }
@@ -1555,7 +1577,7 @@
             // Markdown escape. Encode just those backslashes as literal text,
             // preserving paths and sequences such as \n elsewhere (issue #25).
             let text = normalizeWhitespace(getText(cell));
-            if (widgetBars.has(cell.parentElement)) text = text.replace(/[`*_\[\]<>]/g, '\\$&');
+            if (widgetBars.has(cell.parentElement)) text = text.replace(/[\\`*_\[\]<>]/g, '\\$&');
             return text.replace(/\\+|\|/g, (part, index) => {
                 if (part === '|') return '\\|';
                 return text[index + part.length] === '|' ? '&#92;'.repeat(part.length) : part;
@@ -2077,7 +2099,8 @@
                 if (token) media.set(target, token);
                 else if (!caption || (budget.deferred && getWindow(doc)?.CanvasRenderingContext2D)) incrementWidgetStat(stats, 'missingImages');
                 const description = doc.createElement('p');
-                if (caption) description.textContent = 'Graphic text: ' + (format === 'markdown' ? literal(caption).replace(/[:&]/g, '\\$&') : caption);
+                if (caption) description.textContent = 'Graphic text: ' + (format === 'markdown'
+                    ? caption.replace(/[\\`*_\[\]()<>|/:&]/g, '\\$&') : caption);
                 if (token || !caption) image.before(target);
                 if (caption) image.before(description);
                 image.remove();
