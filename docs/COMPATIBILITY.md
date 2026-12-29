@@ -1,16 +1,17 @@
 # Browser compatibility
 
-The browser matrix runs with pinned Playwright 1.63.0 on Linux CI. It uses synthetic conversations and intercepts every network request, so it needs no provider credentials and publishes no private chat data. Each engine runs 28 checks, 84 in all. Current results are attached to the release PR; the matrix must pass before release.
+The browser matrix runs with pinned Playwright 1.65.1 on Linux CI. It uses synthetic conversations and intercepts every network request, so it needs no provider credentials and publishes no private chat data. Each engine runs 34 checks, 102 in all. Current results are attached to the release PR; the matrix must pass before release.
 
 | Distribution or behavior | Chromium | Firefox | WebKit |
 | --- | --- | --- | --- |
-| ChatGPT Markdown, HTML, PDF-ready console bundles | CI | CI | CI |
+| ChatGPT ZIP, Markdown, HTML and PDF-ready console bundles | CI | CI | CI |
 | ChatGPT's 2026 transcript layout (`li[data-message-role]`): every format, plus the userscript launcher under strict CSP | CI | CI | CI |
 | Signed-in ChatGPT's `flex-direction: column-reverse` transcript, virtualized: swept from the newest turn up, in order | CI | CI | CI |
 | Gemini Markdown console bundle | CI | CI | CI |
-| Four full self-contained bookmarklet URLs | CI | CI | CI |
-| Both ChatGPT userscripts: Markdown/PDF menu downloads without Share | CI | CI | CI |
+| Five full self-contained bookmarklet URLs | CI | CI | CI |
+| Both ChatGPT userscripts: ZIP/Markdown/PDF menu downloads without Share | CI | CI | CI |
 | Rich ChatGPT/Gemini extraction in all engine formats; rendered HTML images/tables | CI | CI | CI |
+| Export all (.zip) with text alone or 1,243 turns, real PDF, JSON, uploads, generated files and missing-file reporting | CI | CI | CI |
 | Markdown ZIP downloads: readable local image links, exact raster bytes, valid ZIP CRCs; text-only `.md` fallback | CI | CI | CI |
 | 1,243-message payload: every turn, order, timestamp, no DOM sweep | CI | CI | CI |
 | App-backed research recovery in Markdown/HTML/PDF-ready output | CI | CI | CI |
@@ -34,7 +35,7 @@ CI retains HTML reports and failure traces for 14 days. Retries are disabled so 
 
 - These checks execute real browser engines and verify real downloaded files, but provider pages/API responses are fixtures. A provider can change its private API or rendered markup independently of a browser update.
 - Chromium is engine coverage relevant to Chrome/Edge; WebKit is engine coverage relevant to Safari. This is not a certification of every branded release, operating system, mobile browser, or userscript manager.
-- The userscript source executes under a strict policy in CI. Installing/updating through Tampermonkey, Violentmonkey, or Greasemonkey remains a separate manager check. PDF export produces an HTML file intended for the browser's Print / Save as PDF action; it is not a native PDF download.
+- The userscript source executes under a strict policy in CI. Installing/updating through Tampermonkey, Violentmonkey, or Greasemonkey remains a separate manager check. The standalone PDF action produces print-ready HTML. The ZIP contains a native PDF.
 - Bookmarklet tests execute the complete JavaScript URL from a link; they do not save a bookmark. Each bookmarklet is over 100,000 characters. Chromium stores bookmark URLs up to 2 MB, but Firefox's Places validator rejects anything over 65,536 characters (`DB_URL_LENGTH_MAX` in `PlacesUtils.sys.mjs`), so Firefox users need the userscript or the console. No remote-code loader or policy bypass is introduced.
 - Temporary-chat image previews, ongoing/completed Deep Research tasks, enterprise workspaces, Gemini virtualization, and the original long-chat report remain live-provider release checks. Do not infer those results from fixture success.
 

@@ -4,6 +4,32 @@
 
 All shipped exporters are generated from the shared engine in `src/extraction-engine.js`. The console scripts remain self-contained and pasteable; the userscripts embed the same engine plus the native ChatGPT menu integration from `src/userscript-ui.js` at build time.
 
+### Export all (.zip)
+
+Choose **Export all (.zip)** in either ChatGPT userscript or run [exporter-zip.js](../exporter-zip.js). The installed console shortcut is `ChatExporter.zip()`. The archive includes the following files.
+
+| Entry | Contents |
+| --- | --- |
+| `<title> (YYYY-MM-DD).md` | Markdown with local links for recovered files |
+| `<title> (YYYY-MM-DD).pdf` | Searchable, paginated PDF transcript with previews of supported local images |
+| `conversation.json` | Visible messages on the active branch, senders, available timestamps, local references and completeness |
+| `images/` and `files/` | Available raster images, uploads and generated files |
+| `missing-files.txt` | Appears when a requested attachment failed, expired or exceeded a limit |
+
+Extract the entire ZIP before opening its contents. The PDF uses a transcript layout. Code and equations may retain Markdown notation. If canvas is disabled, some non-Western glyphs or previews may be unavailable in the PDF. The Markdown and JSON preserve the text.
+
+A single extraction feeds the three transcripts. ChatGPT file IDs and generated download links use the open session. Downloads are limited by default to 100 MiB per file and 256 MiB in total for retrieved attachments. The page fallback can only save media exposed by the page and uses the existing embedded-image limits. The exporter does not crawl outside links, recover deleted files or include hidden system records. If a file is missing, check whether it still opens in ChatGPT.
+
+To adjust the download limits with the engine loaded, use the async API. For example, this allows up to 150 MiB per file and 300 MiB total. Larger archives require more browser memory.
+
+```js
+await ChatExporterEngine.exportConversationFull({
+    provider: 'chatgpt', format: 'zip',
+    maxArchiveFileBytes: 150 * 1024 * 1024,
+    maxTotalArchiveBytes: 300 * 1024 * 1024
+});
+```
+
 ### 1. **exporter-markdown.js** - Markdown Export
 - **Output:** `.md` for text-only conversations; `.zip` when image bytes are available
 - **Best for:** Text editors, GitHub, documentation
@@ -60,14 +86,15 @@ Use `gemini-exporter-markdown.js` from a conversation at `gemini.google.com/app`
 
 | Format | File Size | Editability | Formatting | Best Use Case |
 |--------|-----------|-------------|------------|---------------|
+| All (.zip) | Varies with attachments | Yes | Markdown, PDF, JSON | Offline archive |
 | Markdown (.md / .zip) | Small text; separate image bytes | Easy | Basic | Documentation, GitHub |
-| PDF (.pdf) | Medium | No | Professional | Archiving, Sharing |
+| Standalone PDF-ready (.html) | Medium | No | Print layout | Save as PDF in the browser |
 | HTML (.html) | Small | Yes (with editor) | Rich | Web viewing, Custom styling |
 
 ## Notes
 
 - **PDF Exporter:** Downloads an HTML file with clear instructions. Open it and press Ctrl+P to save as PDF
-- **Userscripts:** Add Markdown and PDF actions beneath Share in conversation menus and replace the header Share dialog with Copy link, Markdown, and PDF actions
+- **Userscripts:** Both include ZIP, Markdown and PDF-ready actions in the conversation and Share menus
 - **HTML Exporter:** Basic HTML for web viewing. Can also be printed to PDF but without special formatting
 - **File Names:** All exporters now use the conversation title for better organization
 - **Math:** Markdown exports use common MathJax delimiters so compatible viewers can render equations
@@ -77,7 +104,11 @@ Use `gemini-exporter-markdown.js` from a conversation at `gemini.google.com/app`
 
 ## Troubleshooting
 
-### PDF not working?
+### Only Markdown downloaded?
+
+Update one installer to v1.3.0, refresh the chat and select **Export all (.zip)**. For console exports use `exporter-zip.js`. The Markdown action only bundles images.
+
+### Standalone PDF not working?
 - The PDF exporter creates an HTML file optimized for printing
 - Open the downloaded HTML file in your browser
 - Press Ctrl+P (Cmd+P on Mac) and choose "Save as PDF"

@@ -17,7 +17,308 @@
     })(typeof globalThis !== 'undefined' ? globalThis : this, function buildChatExporterEngine() {
         'use strict';
 
-        const ENGINE_VERSION = '1.2.5';
+        const ENGINE_VERSION = '1.3.0';
+        async function renderArchivePdf(doc, markdown, images = []) {
+            const win = doc?.defaultView;
+            const encoder = new TextEncoder();
+            // Object 1 is the catalog, 2 the page tree, and 3 the shared fonts.
+            const objects = [null, '<< /Type /Catalog /Pages 2 0 R >>', null, null];
+            const add = value => `${objects.push(value) - 1} 0 R`;
+            const stream = (data, extra = '') => add([`<< /Length ${data.length} ${extra} >>\nstream\n`, data, '\nendstream']);
+            const fonts = ['Helvetica', 'Helvetica-Bold', 'Courier'].map((name, i) =>
+                `/F${i} ${add(`<< /Type /Font /Subtype /Type1 /BaseFont /${name} /Encoding /WinAnsiEncoding >>`)}`);
+            const canvas = win?.CanvasRenderingContext2D && doc.createElement('canvas');
+            let ctx;
+            try {
+                ctx = canvas && canvas.getContext('2d');
+            } catch { /* Canvas may be disabled. Keep the text layer in that case. */ }
+
+            // Only local pixels ever reach the PDF. Flatten transparency on white and
+            // keep previews smaller than the original files supplied alongside it.
+            function jpeg(width, height, paint) {
+                canvas.width = width;
+                canvas.height = height;
+                ctx.fillStyle = 'white';
+                ctx.fillRect(0, 0, width, height);
+                paint();
+                const url = canvas.toDataURL('image/jpeg', 0.92);
+                if (!url.startsWith('data:image/jpeg;base64,')) throw new Error('JPEG encoding unavailable');
+                const binary = win.atob(url.slice(url.indexOf(',') + 1));
+                const data = new Uint8Array(binary.length);
+                for (let i = 0; i < data.length; i++) data[i] = binary.charCodeAt(i);
+                return stream(data, `/Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode`);
+            }
+
+            const previews = new Map(images.map(image => [image.path, { data: image.data }]));
+            async function preview(image) {
+                if (!ctx || !win.createImageBitmap || image.attempted) return;
+                image.attempted = true;
+                let bitmap;
+                try {
+                    bitmap = await win.createImageBitmap(new win.Blob([image.data]));
+                    const scale = Math.min(1, 1032 / bitmap.width, 880 / bitmap.height);
+                    const width = Math.max(1, Math.round(bitmap.width * scale));
+                    const height = Math.max(1, Math.round(bitmap.height * scale));
+                    const ref = jpeg(width, height, () => ctx.drawImage(bitmap, 0, 0, width, height));
+                    image.preview = { ref, width: width / 2, height: height / 2 };
+                } catch {
+                    // Retain the caption and path even when the image cannot decode.
+                } finally {
+                    bitmap?.close();
+                }
+            }
+
+            // Standard PDF fonts cover Western text. Give other scripts local Type 3
+            // glyphs with explicit Unicode mappings so copying and searching still work.
+            // Paint joined characters together, including emoji sequences.
+            const glyphs = new Map();
+            const extraFonts = [];
+            function glyph(text) {
+                if (glyphs.has(text)) return glyphs.get(text);
+                let group = extraFonts.at(-1);
+                if (!group || group.length === 100) {
+                    group = [];
+                    extraFonts.push(group);
+                }
+                const code = (group.length + 1).toString(16).padStart(2, '0');
+                const name = `G${code}`;
+                let width = 600;
+                let picture = '';
+                let draw = 'BT /F0 1000 Tf (?) Tj ET';
+                if (ctx) {
+                    try {
+                        const font = '48px sans-serif';
+                        ctx.font = font;
+                        const pixels = Math.max(1, Math.min(2700, Math.ceil(ctx.measureText(text).width)));
+                        width = Math.round(pixels * 1000 / 48);
+                        picture = jpeg(pixels, 72, () => {
+                            ctx.font = font;
+                            ctx.direction = rightToLeft.test(text) ? 'rtl' : 'ltr';
+                            ctx.textAlign = 'left';
+                            ctx.fillStyle = '#172b38';
+                            ctx.fillText(text, 0, 52, pixels);
+                        });
+                        draw = `${width} 0 0 1500 0 -417 cm /${name} Do`;
+                    } catch { /* Text extraction still has the Unicode mapping. */ }
+                }
+                const unicode = utf16Hex(text);
+                const proc = stream(`${width} 0 d0\n${draw}`);
+                group.push({ name, code, unicode, proc, width, picture });
+                const result = { font: extraFonts.length, code };
+                glyphs.set(text, result);
+                return result;
+            }
+
+            function utf16Hex(text) {
+                let hex = '';
+                for (let i = 0; i < text.length; i++) hex += text.charCodeAt(i).toString(16).padStart(4, '0');
+                return hex;
+            }
+
+            function unicodeFonts() {
+                extraFonts.forEach((group, i) => {
+                    const cmap = stream(`/CIDInit /ProcSet findresource begin 12 dict begin begincmap
+        /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+        /CMapName /Unicode${i} def /CMapType 2 def
+        1 begincodespacerange <00> <FF> endcodespacerange
+        ${group.length} beginbfchar
+        ${group.map(g => `<${g.code}> <${g.unicode}>`).join('\n')}
+        endbfchar endcmap CMapName currentdict /CMap defineresource pop end end`);
+                    const maxWidth = Math.max(...group.map(g => g.width));
+                    const ref = add(`<< /Type /Font /Subtype /Type3 /FontBBox [0 -417 ${maxWidth} 1083] /FontMatrix [0.001 0 0 0.001 0 0]
+        /FirstChar 1 /LastChar ${group.length} /Widths [${group.map(g => g.width).join(' ')}]
+        /Encoding << /Type /Encoding /Differences [1 ${group.map(g => '/' + g.name).join(' ')}] >>
+        /CharProcs << ${group.map(g => `/${g.name} ${g.proc}`).join(' ')} >> /ToUnicode ${cmap}
+        /Resources << /Font << ${fonts[0]} >> /XObject << ${group.filter(g => g.picture).map(g => `/${g.name} ${g.picture}`).join(' ')} >> >> >>`);
+                    fonts.push(`/U${i + 1} ${ref}`);
+                });
+            }
+
+            const punctuation = '€\0‚ƒ„…†‡ˆ‰Š‹Œ\0Ž\0\0‘’“”•–—˜™š›œ\0žŸ';
+            const rightToLeft = /[\u0590-\u08ff]/;
+            function textCommands(text, font, size) {
+                const unicode = run => {
+                    const g = glyph(run);
+                    return `/U${g.font} ${size} Tf <${g.code}> Tj `;
+                };
+                // Keep bidirectional runs together so the browser can shape them.
+                if (ctx && rightToLeft.test(text) && text.length <= 120) return unicode(text);
+                let result = '';
+                const encoded = text.replace(/[^\x20-\x7e\xa0-\xff]/gu, c => {
+                    const index = punctuation.indexOf(c);
+                    return index < 0 ? c : String.fromCharCode(128 + index);
+                });
+                for (const match of encoded.matchAll(/[\x20-\xff]+|[^\x20-\xff]{1,48}/gu)) {
+                    const run = match[0];
+                    if (run.charCodeAt(0) > 255) {
+                        result += unicode(run);
+                    } else {
+                        // Escape delimiters and write non-ASCII bytes as octal, never
+                        // copying raw user data into PDF instructions.
+                        const literal = run.replace(/[()\\\x80-\xff]/g, c =>
+                            '\\' + (c.charCodeAt(0) < 128 ? c : c.charCodeAt(0).toString(8)));
+                        result += `/F${font} ${size} Tf (${literal}) Tj `;
+                    }
+                }
+                return result;
+            }
+
+            // Wrap by estimated glyph advance, splitting unbroken URLs and code in a
+            // single pass. Keep a little slack for font substitutions in PDF readers.
+            const widths = new Map();
+            function advance(c, font) {
+                const unicode = c.charCodeAt(0) > 255 && !punctuation.includes(c);
+                if (unicode && (!ctx || c.charCodeAt(0) > 0x2000)) return 1.1;
+                if (font === 2 && !unicode) return 0.6;
+                const key = font + c;
+                if (!widths.has(key)) {
+                    if (ctx) {
+                        ctx.font = unicode ? '100px sans-serif' : `${font ? 'bold ' : ''}100px Arial, sans-serif`;
+                        widths.set(key, Math.max(0.25, ctx.measureText(c).width / 100));
+                    } else {
+                        widths.set(key, /[iIl.,'! ]/.test(c) ? 0.34 : /[a-z0-9]/.test(c) && !/[mw]/.test(c) ? 0.62 : 1);
+                    }
+                }
+                return widths.get(key);
+            }
+
+            function* wrap(text, font, size) {
+                const limit = 494 / size;
+                let line = '', width = 0, space = 0, before = 0;
+                for (const c of text) {
+                    const step = advance(c, font);
+                    if (width + step > limit && line) {
+                        if (space && space < line.length) {
+                            yield line.slice(0, space);
+                            line = line.slice(space);
+                            width -= before;
+                        } else {
+                            yield line;
+                            line = '';
+                            width = 0;
+                        }
+                        space = 0;
+                    }
+                    line += c;
+                    width += step;
+                    if (c === ' ') {
+                        space = line.length;
+                        before = width;
+                    }
+                }
+                if (line) yield line;
+            }
+
+            const pages = [];
+            let lines = [], pictures = [], y = 744;
+            function finishPage() {
+                const count = pages.length + 1;
+                lines.push(`0.44 g BT /F0 9 Tf 48 29 Td (Chat Exporter   /   ${count}) Tj ET`);
+                const content = stream(lines.join('\n'));
+                pages.push(add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents ${content} /Resources << /Font 3 0 R /XObject << ${pictures.join(' ')} >> >> >>`));
+                lines = [];
+                pictures = [];
+                y = 744;
+            }
+            function fit(height) {
+                if (y - height < 50) finishPage();
+            }
+
+            let fence = '', recap = false;
+            for (let line of markdown.split(/\r?\n/)) {
+                const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+                if (marker && (!fence || (marker[1].startsWith(fence) && !marker[2].trim()))) {
+                    fence = fence ? '' : marker[1];
+                    y -= 4;
+                    continue;
+                }
+                if (!line.trim()) {
+                    y -= fence ? 13 : 5;
+                    continue;
+                }
+                if (!fence && line === '---') {
+                    if (y > 72) lines.push(`0.84 G 0.5 w 48 ${y - 3} m 564 ${y - 3} l S`);
+                    y -= 12;
+                    continue;
+                }
+                const heading = !fence && /^(#{1,6})\s+/.exec(line);
+                // Local links on their own line double as file captions in print.
+                const caption = !fence && /^!?\[((?:\\.|[^\[\]\\])*)\]\(((?:files|images)\/[^()\s]+)\)$/.exec(line);
+                if (caption) {
+                    let path = caption[2];
+                    try { path = decodeURIComponent(path); } catch { /* Keep a literal percent. */ }
+                    const label = caption[1].replace(/\\([\[\]\\])/g, '$1');
+                    line = label ? label + '  ·  ' + path : path;
+                }
+                const size = fence ? 9 : caption ? 10 : heading ? [0, 21, 16, 13, 12, 11, 11][heading[1].length] : 11;
+                const font = fence ? 2 : heading ? 1 : 0;
+                if (heading) {
+                    line = line.slice(heading[0].length);
+                    fit(size + 36);
+                }
+                if (!fence) {
+                    line = line.replace(/^\*\*([^*]+)\*\*/, '$1');
+                    if (line.startsWith('<small><strong>Reasoning / progress:</strong>')) recap = true;
+                    if (recap) {
+                        recap = !line.endsWith('</small>');
+                        line = line.replace(/<\/?(?:small|strong)>|<br>/g, '')
+                            .replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
+                    }
+                }
+                line = line.replaceAll('\t', '    ').replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').normalize('NFC');
+                for (const part of wrap(line, font, size)) {
+                    fit(size + 5);
+                    y -= size;
+                    const color = heading ? '0.02 0.36 0.34' : caption ? '0.26 0.36 0.40' : '0.09 0.16 0.22';
+                    lines.push(`${color} rg BT 48 ${y} Td ${textCommands(part, font, size)}ET`);
+                    y -= 5;
+                }
+                if (!fence && previews.size) {
+                    for (const match of line.matchAll(/\bimages\/image-\d+\.\w+\b/g)) {
+                        const image = previews.get(match[0]);
+                        if (!image) continue;
+                        await preview(image);
+                        if (!image.preview) continue;
+                        const { ref, width, height } = image.preview;
+                        fit(height + 12);
+                        y -= height + 6;
+                        const name = 'I' + pictures.length;
+                        pictures.push(`/${name} ${ref}`);
+                        lines.push(`q ${width} 0 0 ${height} 48 ${y} cm /${name} Do Q`);
+                        y -= 6;
+                    }
+                }
+            }
+            finishPage();
+            unicodeFonts();
+            objects[2] = `<< /Type /Pages /Count ${pages.length} /Kids [${pages.join(' ')}] >>`;
+            objects[3] = `<< ${fonts.join(' ')} >>`;
+
+            const chunks = [], offsets = [];
+            let length = 0;
+            function write(part) {
+                const bytes = typeof part === 'string' ? encoder.encode(part) : part;
+                chunks.push(bytes);
+                length += bytes.length;
+            }
+            write('%PDF-1.7\n');
+            for (let i = 1; i < objects.length; i++) {
+                offsets.push(String(length).padStart(10, '0') + ' 00000 n \n');
+                write(`${i} 0 obj\n`);
+                const object = objects[i];
+                if (Array.isArray(object)) object.forEach(write);
+                else write(object);
+                write('\nendobj\n');
+            }
+            write(`xref\n0 ${objects.length}\n0000000000 65535 f \n${offsets.join('')}trailer\n<< /Size ${objects.length} /Root 1 0 R >>\nstartxref\n${length}\n%%EOF\n`);
+            const bytes = new Uint8Array(length);
+            let offset = 0;
+            for (const chunk of chunks) {
+                bytes.set(chunk, offset);
+                offset += chunk.length;
+            }
+            return bytes;
+        }
 
         // Pixels of slack when deciding the scroll container has reached its end.
         const BOTTOM_TOLERANCE = 4;
@@ -1416,6 +1717,7 @@
 
             annotatePreWrapElements(element, clone);
             const mediaSources = annotateMediaSources(element, clone, options.imageBudget || createImageBudget(options));
+            if (options.pageFiles) collectPageFiles(clone, options.pageFiles);
             const citations = collectCitations(clone);
             processSourceReferences(clone, format, replacements);
             // Cards implemented as buttons disappear with the rest of the UI if
@@ -1598,11 +1900,12 @@
             const key = messageKey(messageElement, provider, state.container);
             if (state.seen.has(key)) return true;
             const contentRoot = selectContentRoot(messageElement, provider);
+            const pageFiles = state.archive && provider.id === 'chatgpt' ? [] : null;
             const content = serializeMessageContent(contentRoot, format, {
-                stripMessageMetadata: true, imageBudget: state.imageBudget
+                stripMessageMetadata: true, imageBudget: state.imageBudget, pageFiles
             });
             // Empty mounted turns stay eligible for a later capture.
-            if (!normalizeWhitespace(content)) return false;
+            if (!normalizeWhitespace(content) && !pageFiles?.length) return false;
             state.seen.add(key);
 
             const index = state.messages.length;
@@ -1618,6 +1921,12 @@
                 order: conversationOffset(messageElement, state.container, provider)
             };
             if (messageId) message.providerMessageId = messageId;
+            if (pageFiles) {
+                state.archive.set(message, {
+                    messageId: providerIds(messageId)[0],
+                    descriptors: pageFiles
+                });
+            }
             if (timestamp) Object.assign(message, timestamp);
             state.messages.push(message);
             state.lines = (state.lines || 0) + String(content).split('\n').length;
@@ -2018,6 +2327,7 @@
             const root = { name: '', attributes: new Map(), children: [] };
             const stack = [root];
             const closers = dilCodeSpanClosers(source);
+            const downloads = new Set();
             let evidence = false;
             let text = '';
             let at = 0;
@@ -2108,6 +2418,12 @@
                             const region = source.slice(at + tag[0].length, end - 1);
                             flush();
                             if (isDilEvidence(name, region)) evidence = true;
+                            if (name === 'button' || name === 'Link') {
+                                // Only literal sandbox destinations, never executable expressions.
+                                for (const hit of region.matchAll(/["'](sandbox:(?:\/\/[\w.-]+)?\/mnt\/data\/[^"'\r\n]+)["']/g)) {
+                                    downloads.add(hit[1]);
+                                }
+                            }
                             const element = { name, attributes: dilAttributes(region), children: [] };
                             top().children.push(element);
                             at = end;
@@ -2133,7 +2449,7 @@
             }
 
             flush();
-            return { nodes: root.children, evidence };
+            return { nodes: root.children, evidence, downloads };
         }
 
         // Lift the indentation layout gave a block of text, keeping each line's
@@ -2723,12 +3039,13 @@
             };
 
             (Array.isArray(message?.metadata?.attachments) ? message.metadata.attachments : []).forEach(attachment => {
-                const fileId = attachment?.id || attachment?.file_id || '';
+                const fileId = attachment?.id || attachment?.file_id || attachment?.library_file_id || '';
                 const mimeType = String(attachment?.mime_type || attachment?.content_type || '');
                 add({
                     kind: /^image\//i.test(mimeType) ? 'image' : 'file',
                     fileId: String(fileId || ''),
-                    name: String(attachment?.name || attachment?.filename || fileId || ''),
+                    name: String(attachment?.name || attachment?.filename || attachment?.file_name || fileId || ''),
+                    ...(attachment?.library_file_id ? { libraryFileId: String(attachment.library_file_id) } : {}),
                     mimeType
                 });
             });
@@ -3212,10 +3529,8 @@
             }
         }
 
-        async function readImageBody(response, maxBytes) {
+        async function readFileBody(response, maxBytes) {
             if (!response.ok) return null;
-            const contentType = String(response.headers?.get?.('content-type') || '');
-            if (/application\/json/i.test(contentType)) return readJsonBody(response);
             const declaredSize = Number(response.headers?.get?.('content-length') || 0);
             if (declaredSize > maxBytes) {
                 await response.body?.cancel?.();
@@ -3254,25 +3569,43 @@
             return bytes.byteLength <= maxBytes ? bytes : null;
         }
 
-        async function fetchEmbeddedImage(doc, descriptor, options) {
-            if (!descriptor.fileId) return null;
+        // The first request can be either an API envelope or the actual file.
+        // Preserve a direct JSON upload byte-for-byte. The signed second request
+        // is always a file, so it can never supply another download URL.
+        async function readDownloadResponse(response, maxBytes, expectsJson) {
+            const type = response.headers?.get?.('content-type') || '';
+            if (!/application\/json/i.test(type) || /attachment/i.test(response.headers?.get?.('content-disposition') || '')) {
+                return readFileBody(response, maxBytes);
+            }
+            if (!response.arrayBuffer && !response.body?.getReader) return readJsonBody(response);
+            const envelopeLimit = 128 * 1024;
+            const bytes = await readFileBody(response, expectsJson ? Math.max(maxBytes, envelopeLimit) : envelopeLimit);
+            if (!bytes) return null;
+            if (bytes.length > envelopeLimit) return bytes;
+            const json = JSON.parse(new TextDecoder().decode(bytes));
+            if (expectsJson && !json?.download_url && !json?.downloadUrl && json?.status !== 'error' && !json?.error_code) return bytes;
+            return json;
+        }
+
+        async function fetchChatFile(doc, endpoint, options, maxBytes, descriptor) {
+            const expectsJson = /\.json$/i.test(descriptor?.name) || /application\/json/i.test(descriptor?.mimeType);
             let timeout = attachmentRequestTimeout(doc, options);
             if (timeout <= 0) return null;
-            const maxBytes = options.maxEmbeddedImageBytes ?? MAX_EMBEDDED_IMAGE_BYTES;
-            const endpoint = `/backend-api/files/download/${encodeURIComponent(descriptor.fileId)}?inline=true`;
             // The same private API behind the same session: without the bearer
             // token this hands back the signed-out shape rather than the file.
             let response = await fetchWithTimeout(doc, endpoint, {
                 headers: chatGptAuthHeaders(options.chatGptAuth)
-            }, timeout, response => readImageBody(response, maxBytes));
+            }, timeout, response => readDownloadResponse(response, maxBytes, expectsJson));
             if (!response?.ok) return null;
 
             let contentType = String(response.headers?.get?.('content-type') || '');
-            if (/application\/json/i.test(contentType)) {
+            let fileName = '';
+            if (/application\/json/i.test(contentType) && !(response.body instanceof Uint8Array)) {
                 const metadata = response.body;
                 // This endpoint reports failure as HTTP 200 with an error envelope,
                 // so response.ok says nothing about whether a file came back.
-                if (metadata?.status === 'error') return null;
+                if (metadata?.status === 'error' || Number(metadata?.file_size_bytes) > maxBytes) return null;
+                fileName = String(metadata?.file_name || '');
                 const downloadUrl = metadata?.download_url || metadata?.downloadUrl || metadata?.url;
                 if (!downloadUrl || !isSafeRemoteImageSource(downloadUrl) || new URL(downloadUrl).protocol !== 'https:') return null;
 
@@ -3284,20 +3617,31 @@
                 if (timeout <= 0) return null;
                 response = await fetchWithTimeout(doc, downloadUrl, sameOrigin
                     ? { credentials: 'include', headers: chatGptAuthHeaders(options.chatGptAuth) }
-                    : { credentials: 'omit', redirect: 'follow' }, timeout, response => readImageBody(response, maxBytes));
+                    : { credentials: 'omit', redirect: 'follow' }, timeout, response => readFileBody(response, maxBytes));
                 if (!response?.ok) return null;
-                contentType = String(response.headers?.get?.('content-type') || '');
+                contentType = String(response.headers?.get?.('content-type') || metadata.mime_type || '');
+                if (/application\/json/i.test(contentType) && !expectsJson && !/\.json$/i.test(fileName)) return null;
             }
 
-            const mimeType = contentType && !/^application\/octet-stream(?:;|$)/i.test(contentType)
-                ? imageMimeType(contentType) : imageMimeType(descriptor.mimeType);
-            if (!mimeType) return null;
             const declaredSize = Number(response.headers?.get?.('content-length') || 0);
             if (declaredSize > maxBytes) return null;
 
             const bytes = response.body;
             if (!(bytes instanceof Uint8Array)) return null;
-            if (bytes.byteLength === 0 || bytes.byteLength > maxBytes) return null;
+            if (bytes.byteLength > maxBytes) return null;
+            return { bytes, contentType, fileName };
+        }
+
+        async function fetchEmbeddedImage(doc, descriptor, options) {
+            if (!descriptor.fileId) return null;
+            const maxBytes = options.maxEmbeddedImageBytes ?? MAX_EMBEDDED_IMAGE_BYTES;
+            const endpoint = `/backend-api/files/download/${encodeURIComponent(descriptor.fileId)}?inline=true`;
+            const file = await fetchChatFile(doc, endpoint, options, maxBytes);
+            if (!file?.bytes.length) return null;
+            const { bytes, contentType } = file;
+            const mimeType = contentType && !/^application\/octet-stream(?:;|$)/i.test(contentType)
+                ? imageMimeType(contentType) : imageMimeType(descriptor.mimeType);
+            if (!mimeType) return null;
             const dataUrl = bytesToDataUrl(bytes, mimeType, doc);
             return dataUrl ? { dataUrl, size: bytes.byteLength } : null;
         }
@@ -3320,7 +3664,7 @@
                 if (maxBytes > 0) {
                     const timeout = Math.min(METADATA_FETCH_TIMEOUT, until - now(win));
                     const response = timeout > 0 ? await fetchWithTimeout(doc, url, { credentials: 'omit' }, timeout,
-                        response => readImageBody(response, maxBytes)) : null;
+                        response => readFileBody(response, maxBytes)) : null;
                     const mimeType = imageMimeType(response?.headers?.get?.('content-type'));
                     if (response?.ok && mimeType && response.body instanceof Uint8Array && response.body.byteLength > 0) {
                         dataUrl = bytesToDataUrl(response.body, mimeType, doc);
@@ -3541,7 +3885,13 @@
             let imagesRead = 0;
 
             for (const { entry, message, descriptors } of rendered) {
-                for (const descriptor of descriptors) {
+                // ZIP keeps bytes directly, avoiding an extra base64 copy and the
+                // inline-image budget. Keep identifiers in a per-export WeakMap.
+                if (options.archive) {
+                    preserveDownloadButtons(message, entry.message);
+                    options.archive.set(message, { messageId: entry.message.id || entry.nodeId, descriptors });
+                }
+                for (const descriptor of options.archive ? [] : descriptors) {
                     const name = descriptor.name || (descriptor.kind === 'image' ? 'Image attachment' : 'File attachment');
 
                     if (descriptor.kind === 'sandbox') {
@@ -3590,7 +3940,7 @@
                 }
 
                 // A turn with neither text nor media has nothing to export.
-                if (!normalizeWhitespace(message.content)) continue;
+                if (!normalizeWhitespace(message.content) && !(options.archive && descriptors.length)) continue;
                 message.index = messages.length;
                 messages.push(message);
                 exportedEntries.set(message, entry);
@@ -3759,8 +4109,16 @@
                 // copy is added only for images the page did not embed, or the
                 // export carried each upload twice.
                 let shownOnPage = message.source ? 0 : embeddedPageImageCount(message.content, format);
+                if (options.archive) {
+                    preserveDownloadButtons(message, entry.message);
+                    const page = options.archive.get(message);
+                    const stored = descriptors.filter(item => item.kind !== 'image' || shownOnPage-- <= 0);
+                    const extra = (page?.descriptors || []).filter(item =>
+                        !descriptors.some(other => other.fileId === item.fileId || other.name === item.name));
+                    options.archive.set(message, { messageId: entry.message.id || entry.nodeId, descriptors: [...stored, ...extra] });
+                }
 
-                for (const descriptor of descriptors) {
+                for (const descriptor of options.archive ? [] : descriptors) {
                     const name = descriptor.name || (descriptor.kind === 'image' ? 'Image attachment' : 'File attachment');
 
                     if (descriptor.kind === 'image') {
@@ -4048,13 +4406,14 @@
             const maxScrollSteps = options.maxScrollSteps ?? DEFAULT_MAX_SCROLL_STEPS;
             const historyWait = options.historyWait ?? HISTORY_WAIT;
             const win = getWindow(doc);
-            const wait = ms => new Promise(resolve => (win?.setTimeout || setTimeout)(resolve, ms));
+            const setTimer = win?.setTimeout?.bind(win) || setTimeout;
+            const wait = ms => new Promise(resolve => setTimer(resolve, ms));
 
             const container = options.scroll === false ? null : findScrollContainer(doc, provider);
 
             const emitProgress = event => emitSafely(options, event);
 
-            const state = { seen: new Set(), messages: [], container, lines: 0, imageBudget: options.imageBudget };
+            const state = { seen: new Set(), messages: [], container, lines: 0, imageBudget: options.imageBudget, archive: options.archive };
             const seenKeys = new Set();
             // Turns that were on screen but had nothing to serialize yet. They are
             // the reason for the return pass below.
@@ -4586,6 +4945,9 @@
                 lines.push(`> ${incompleteNotice(conversation)}\n`);
             }
 
+            if (conversation.missingFiles) {
+                lines.push(`> ${conversation.missingFiles} file(s) unavailable. See missing-files.txt in the ZIP.\n`);
+            }
             conversation.messages.forEach(message => {
                 const timestamp = message.timestamp ? ` · ${message.timestamp}` : '';
                 lines.push(`### **${message.sender}**${timestamp}\n`, message.content, '\n---\n');
@@ -4841,14 +5203,13 @@
 
         // Keep Markdown readable and portable: image bytes belong beside the text,
         // not in a multi-megabyte data URL. Only rewrite image syntax outside code.
-        function bundleMarkdownImages(content, doc) {
-            const images = [];
-            const bySource = new Map();
+        function bundleMarkdownImages(content, doc, assets = {}) {
+            const { images = [], bySource = new Map(), sandbox } = assets;
             const win = doc ? getWindow(doc) : null;
             const decode = win?.atob?.bind(win) || (typeof atob === 'function' ? atob : null);
             if (!decode) return { content, images };
 
-            const tokens = /^([ \t>]*)(`{3,}|~{3,})([^\n]*)(?:\n|$)|(`+)|(!\[)|<(\/?)(small|pre|code)\b[^<>\n]*>/gmi;
+            const tokens = /^([ \t>]*)(`{3,}|~{3,})([^\n]*)(?:\n|$)|(`+)|(!\[)|<(\/?)(small|pre|code)\b[^<>\n]*>|(sandbox:(?:\/\/[\w.-]+)?\/mnt\/data\/)/gmi;
             const html = [];
             const parts = [];
             let fence = null;
@@ -4861,7 +5222,7 @@
             };
             let token;
             while ((token = tokens.exec(content))) {
-                const [, indentation, fenceRun, info, ticks, imageStart, closingTag, tag] = token;
+                const [, indentation, fenceRun, info, ticks, imageStart, closingTag, tag, sandboxStart] = token;
                 const offset = token.index;
                 if (offset < inlineEnd) continue;
                 if (tag) {
@@ -4892,6 +5253,45 @@
                     if (end && (paragraphEnd < 0 || end.index < paragraphEnd)) inlineEnd = end.index + ticks.length;
                     continue;
                 }
+                // Generated files use Markdown links (including image links).
+                // Don't download paths merely quoted in examples or code.
+                if (sandboxStart && sandbox) {
+                    const angled = content[offset - 1] === '<';
+                    const open = offset - (angled ? 1 : 0);
+                    if (!content.startsWith('](', open - 2)) {
+                        // A raw generated path may appear in prose with no link label.
+                        if (offset && !/[\s<]/.test(content[offset - 1])) continue;
+                        let end = tokens.lastIndex;
+                        while (end < content.length && !/[\s)\]"'<>`]/.test(content[end])) end++;
+                        while (end > tokens.lastIndex && '.,;:!?*'.includes(content[end - 1])) end--;
+                        if (end === tokens.lastIndex || (angled && content[end] !== '>')) continue;
+                        const href = content.slice(offset, end);
+                        const label = escapeMarkdownLinkText(sandboxDescriptor(href).name);
+                        parts.push(content.slice(written, open), `[${label}](${sandbox(href)})`);
+                        tokens.lastIndex = written = end + (angled ? 1 : 0);
+                        continue;
+                    }
+                    if (escaped(open - 2)) continue;
+                    let depth = 0;
+                    let end = tokens.lastIndex;
+                    const limit = Math.min(content.length, offset + 4096);
+                    while (end < limit && content[end] !== '\n') {
+                        const c = content[end];
+                        if (angled ? c === '>' : c === ')' && depth === 0) break;
+                        if (c === '(') depth++;
+                        if (c === ')') depth--;
+                        end++;
+                    }
+                    if (content[end] !== (angled ? '>' : ')')) continue;
+                    if (!angled) {
+                        const title = /[ \t]+(?:"[^"\n]*"|'[^'\n]*')$/.exec(content.slice(offset, end));
+                        if (title) end = offset + title.index;
+                    }
+                    const href = content.slice(offset, end);
+                    parts.push(content.slice(written, offset), sandbox(href));
+                    tokens.lastIndex = written = end;
+                    continue;
+                }
                 if (!imageStart) continue;
                 const destination = markdownImageDestination(content, offset);
                 tokens.lastIndex = destination.next;
@@ -4919,6 +5319,223 @@
             }
             parts.push(content.slice(written));
             return { content: parts.join(''), images };
+        }
+
+        // On the cloned turn, replace private URLs with a descriptor before
+        // anything can copy a signature or conversation id into the transcript.
+        // Rebuild requests from ids, never from a link supplied by the chat.
+        function collectPageFiles(root, descriptors) {
+            const seen = new Set();
+            for (const link of queryAll(root, 'a[href]')) {
+                if (link.closest('pre, code, code-block')) continue;
+                const href = link.getAttribute('href');
+                if (!isSameOrigin(root.ownerDocument, href)) continue;
+                const url = new URL(href, root.ownerDocument.location.href);
+                const fileId = url.pathname.match(/^\/backend-api\/files\/download\/([^/]+)$/)?.[1];
+                if (fileId) {
+                    link.setAttribute('data-file-id', fileId);
+                    link.removeAttribute('href');
+                } else if (/^\/backend-api\/conversation\/[^/]+\/interpreter\/download$/.test(url.pathname)) {
+                    const path = url.searchParams.get('sandbox_path');
+                    if (path?.startsWith('/mnt/data/')) link.setAttribute('href', 'sandbox:' + escapeMarkdownUrl(path));
+                    else link.removeAttribute('href');
+                }
+            }
+            const selector = '[data-file-id], a[download], [data-testid="attachment"], [data-testid*="file-card"], [data-testid="generated-file"]';
+            for (const card of queryAll(root, selector)) {
+                if (!root.contains(card) || card.closest('pre, code, code-block') || /^sandbox:/i.test(cardHref(card))) continue;
+                const inner = card.querySelector('[data-file-id], a[download]');
+                if (inner && !card.hasAttribute('data-file-id')) continue;
+                const fileId = card.getAttribute('data-file-id');
+                const name = card.getAttribute('download') || card.getAttribute('data-filename') || cardLabel(card) || fileId;
+                if (!name) continue;
+                // Keep the page's own image when it can stand in for the API
+                // file, but don't mistake a PDF or spreadsheet icon for the file.
+                if ((card.matches('img, canvas') || card.querySelector('img, canvas')) &&
+                    (!/\.[a-z0-9]{1,12}$/i.test(name) || /\.(png|jpe?g|gif|bmp|webp|avif)$/i.test(name))) continue;
+                if (!seen.has(fileId || name)) descriptors.push({ kind: 'file', name, fileId });
+                seen.add(fileId || name);
+                // The local link (or unavailable notice) takes its place.
+                card.remove();
+            }
+        }
+
+        function archiveName(filename) {
+            const requested = String(filename);
+            const start = Math.max(requested.lastIndexOf('/'), requested.lastIndexOf('\\')) + 1;
+            // A component must fit in a typical filesystem's 255 UTF-8 bytes,
+            // including the extension and collision suffix. Never split a surrogate.
+            let name = requested.slice(start, start + 160).toWellFormed()
+                .replace(/[<>:"|?*\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '')
+                .replace(/^[. ]+|[. ]+$/g, '');
+            if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) name = '_' + name;
+            if (new TextEncoder().encode(name).length > 220) {
+                const ext = name.match(/\.[A-Za-z0-9]{1,12}$/)?.[0] || '';
+                name = Array.from(name).slice(0, 50).join('') + ext;
+            }
+            return name || 'Conversation';
+        }
+
+        function localHref(path) {
+            return path.split('/').map(part => escapeMarkdownUrl(encodeURIComponent(part))).join('/');
+        }
+
+        function sandboxDescriptor(href) {
+            let path = href.replace(/^sandbox:(?:\/\/[\w.-]+)?/i, '');
+            try { path = decodeURIComponent(path); } catch { /* A literal percent in a filename. */ }
+            return { kind: 'sandbox', sandboxPath: path, name: path.split('/').pop() || 'Generated file', href };
+        }
+
+        async function downloadArchiveFile(doc, options, descriptor, messageId, maxBytes) {
+            const { conversationId } = options;
+            if (!conversationId || options.chatGptMetadata === false || !/^[a-z0-9_-]+$/i.test(conversationId)) return null;
+            if (descriptor.kind === 'sandbox') {
+                const path = descriptor.sandboxPath;
+                if (!messageId || path.length > 4096 || !path.startsWith('/mnt/data/') ||
+                    /[\\\u0000-\u001f]/.test(path) || path.split('/').slice(3).some(part => !part || part === '.' || part === '..')) return null;
+                const query = new URLSearchParams({ message_id: messageId, sandbox_path: path, download_intent: 'true' });
+                return fetchChatFile(doc, `/backend-api/conversation/${conversationId}/interpreter/download?${query}`, options, maxBytes, descriptor);
+            }
+            for (const id of new Set([descriptor.fileId, descriptor.libraryFileId])) {
+                if (!id || !/^[a-z0-9_-]+$/i.test(id)) continue;
+                const query = new URLSearchParams({ conversation_id: conversationId, inline: 'false' });
+                const file = await fetchChatFile(doc, `/backend-api/files/download/${id}?${query}`, options, maxBytes, descriptor);
+                if (file) return file;
+            }
+            return null;
+        }
+
+        // A generated file may only be present in a button handler. A stored
+        // Markdown fallback often keeps the button text but omits its target.
+        function preserveDownloadButtons(message, native) {
+            if (native?.author?.role !== 'assistant') return;
+            const raw = payloadContentText(native.content);
+            if (!raw.includes('sandbox:') || !mayHoldDilSource(raw)) return;
+            const { evidence, downloads } = parseDil(raw);
+            if (!evidence && !dilFallbackMarkdown(native)) return;
+            for (const href of downloads) {
+                const name = archiveName(sandboxDescriptor(href).name);
+                appendMessageEnrichment(message, `[${escapeMarkdownLinkText(name)}](${escapeMarkdownUrl(href)})`, null, href);
+            }
+        }
+
+        // A single extraction feeds every format. Only the visible fields and
+        // local references below go into JSON, never session or provider objects.
+        async function buildArchive(doc, conversation, options) {
+            const images = [];
+            const bySource = new Map();
+            const attachments = [];
+            const pending = new Map();
+            const missing = [];
+            const messages = conversation.messages.map(message => {
+                const { messageId, descriptors = [] } = options.archive.get(message) || {};
+                const refs = [];
+                const add = descriptor => {
+                    const key = descriptor.kind === 'sandbox' ? JSON.stringify([messageId, descriptor.sandboxPath])
+                        : descriptor.fileId || descriptor;
+                    if (!pending.has(key)) pending.set(key, { descriptor, messageId });
+                    const target = pending.get(key);
+                    refs.push({ target, descriptor });
+                    return `${MARKER_PREFIX}FILE_${refs.length - 1}__`;
+                };
+                const sandbox = message.senderType === 'assistant' ? href => add(sandboxDescriptor(href)) : null;
+                const { content } = bundleMarkdownImages(message.content, doc, { images, bySource, sandbox });
+                // Scan the rendered Markdown instead of the raw sandbox matches,
+                // which can also include code samples and truncated filenames.
+                descriptors.filter(item => item.kind !== 'sandbox').forEach(add);
+                return { message, content, refs };
+            });
+
+            const request = { ...options, metadataDeadline: attachmentDeadline(doc, options, pending.size, options.metadataDeadline) };
+            const progress = (phase, percent, lastPreview) => emitSafely(options, {
+                phase, percent, lastPreview, messages: messages.length
+            });
+            let remaining = (options.maxTotalArchiveBytes ?? 256 * 1024 * 1024) -
+                images.reduce((sum, image) => sum + image.data.length, 0);
+            let number = 0;
+            for (const target of pending.values()) {
+                const { descriptor, messageId } = target;
+                const limit = Math.min(remaining, options.maxArchiveFileBytes ?? 100 * 1024 * 1024);
+                progress('files', 60 + Math.floor(25 * number / pending.size), `File ${++number} of ${pending.size}`);
+                let file;
+                if (limit > 0) {
+                    try {
+                        file = await downloadArchiveFile(doc, request, descriptor, messageId, limit);
+                    } catch {
+                        // A broken file must not cost the reader the transcript.
+                    }
+                }
+                const name = archiveName(file?.fileName || descriptor.name || 'Attachment');
+                target.name = name;
+                const type = file?.contentType || '';
+                const generic = !type || /^application\/octet-stream/i.test(type);
+                const extension = name.split('.').at(-1);
+                const mime = generic ? imageMimeType(descriptor.mimeType) || imageMimeType('image/' + extension) : imageMimeType(type);
+                if (!file || (/^text\/html/i.test(type) && !/\.html?$/i.test(name)) ||
+                    (descriptor.kind === 'image' && (!mime || !file.bytes.length))) {
+                    missing.push(name);
+                    continue;
+                }
+                remaining -= file.bytes.length;
+                if (mime) {
+                    const extension = mime.slice(6).replace('jpeg', 'jpg');
+                    target.path = `images/image-${String(images.length + 1).padStart(3, '0')}.${extension}`;
+                    target.image = true;
+                    images.push({ path: target.path, data: file.bytes });
+                } else {
+                    // Prefixing by sequence keeps same-name uploads distinct even
+                    // on case-insensitive filesystems and after name sanitization.
+                    target.path = `files/${String(attachments.length + 1).padStart(3, '0')}-${name}`;
+                    attachments.push({ path: target.path, data: file.bytes });
+                }
+            }
+
+            const marker = new RegExp(`${MARKER_PREFIX}FILE_(\\d+)__`, 'g');
+            const transcript = messages.map(({ message, content, refs }) => {
+                const linked = content.replace(marker, (_, i) => {
+                    const { target, descriptor } = refs[i];
+                    return target.path ? localHref(target.path) : descriptor.href;
+                });
+                const lines = [linked];
+                const files = [];
+                const seen = new Set();
+                for (const { target, descriptor } of refs) {
+                    if (seen.has(target)) continue;
+                    seen.add(target);
+                    files.push({ name: target.name, path: target.path || null });
+                    if (descriptor.kind === 'sandbox') continue;
+                    const label = escapeMarkdownLinkText(target.name);
+                    if (!target.path) lines.push(`[Unavailable file: ${label}]`);
+                    else lines.push(`${target.image ? '!' : ''}[${label}](${localHref(target.path)})`);
+                }
+                return {
+                    sender: message.sender, senderType: message.senderType,
+                    timestamp: message.timestamp, timestampIso: message.timestampIso,
+                    content: lines.filter(Boolean).join('\n\n'), attachments: files
+                };
+            });
+
+            const snapshot = {
+                title: conversation.title, date: conversation.date, provider: conversation.provider,
+                complete: conversation.complete !== false && missing.length === 0,
+                missingFiles: missing, messages: transcript
+            };
+            const content = renderMarkdown({ ...conversation, messages: transcript, missingFiles: missing.length });
+            const stem = archiveName(options.filename || filenameFor(conversation, 'markdown')).replace(/\.(?:md|zip|pdf)$/i, '');
+            progress('pdf', 87, 'Rendering the transcript');
+            const pdf = await renderArchivePdf(doc, content, images);
+            progress('zip', 96, 'Adding documents and files');
+            const files = [
+                { path: stem + '.md', data: content },
+                { path: stem + '.pdf', data: pdf },
+                { path: 'conversation.json', data: JSON.stringify(snapshot, null, 2) + '\n' },
+                ...images, ...attachments
+            ];
+            if (missing.length) files.push({
+                path: 'missing-files.txt',
+                data: 'These files were unavailable or exceeded the export limits. Check the original chat.\n\n' + missing.join('\n') + '\n'
+            });
+            return { content, filename: stem + '.zip', files, missingFiles: missing, transcript };
         }
 
         let crcTable;
@@ -5020,7 +5637,7 @@
             }
         }
 
-        function finishExport(doc, conversation, format, options) {
+        function finishExport(doc, conversation, format, options, archive) {
             if (conversation.messages.length === 0) {
                 const message = 'No messages found. The page structure may have changed.';
                 const win = getWindow(doc);
@@ -5029,32 +5646,22 @@
                 return { conversation, content: '' };
             }
 
-            let content = render(conversation, format);
-            let filename = options.filename || filenameFor(conversation, format);
-            let downloadContent = content;
-            let mimeType = mimeFor(format);
-            let files = [];
+            let content = archive?.content ?? render(conversation, format);
+            let filename = archive?.filename || options.filename || filenameFor(conversation, format);
+            let files = archive?.files || [];
             if (format === 'markdown' && options.bundleImages !== false) {
                 const bundle = bundleMarkdownImages(content, doc);
                 if (bundle.images.length) {
                     content = bundle.content;
-                    // Custom names must not introduce paths into the archive.
-                    const requestedName = String(filename);
-                    const nameStart = Math.max(requestedName.lastIndexOf('/'), requestedName.lastIndexOf('\\')) + 1;
-                    let basename = requestedName.slice(nameStart, nameStart + 160).replace(/[<>:"|?*\u0000-\u001f\u007f]/g, '');
-                    let nameEnd = basename.length;
-                    while (nameEnd > 0 && (basename[nameEnd - 1] === '.' || basename[nameEnd - 1] === ' ')) nameEnd--;
-                    basename = basename.slice(0, nameEnd) || 'Conversation.md';
-                    const markdownName = basename.replace(/\.(?:md|zip)$/i, '') + '.md';
-                    filename = markdownName.replace(/\.md$/i, '.zip');
-                    files = [{ path: markdownName, data: content }, ...bundle.images];
-                    downloadContent = createZip(files, doc);
-                    mimeType = 'application/zip';
+                    const stem = archiveName(filename).replace(/\.(?:md|zip)$/i, '');
+                    filename = stem + '.zip';
+                    files = [{ path: stem + '.md', data: content }, ...bundle.images];
                 }
             }
 
             if (options.download !== false) {
-                downloadFile(doc, downloadContent, filename, mimeType);
+                downloadFile(doc, files.length ? createZip(files, doc) : content,
+                    filename, files.length ? 'application/zip' : mimeFor(format));
                 console.log(`[Chat Exporter] Exported ${conversation.messages.length} messages to ${filename}`);
             }
 
@@ -5073,10 +5680,16 @@
                 if (typeof win?.alert === 'function') win.alert(message);
             }
 
+            if (archive) {
+                const messages = conversation.messages.map((message, i) => ({ ...message, ...archive.transcript[i] }));
+                return { conversation: { ...conversation, messages }, content, filename, files, missingFiles: archive.missingFiles };
+            }
             return { conversation, content, filename, files };
         }
 
         function exportConversation(options = {}) {
+            // ZIP always needs the async pass for downloads and PDF rendering.
+            if (options.format === 'zip') return exportConversationFull(options);
             const doc = resolveDocument(options.document);
             const format = options.format || 'markdown';
             const conversation = extractConversation({
@@ -5091,13 +5704,30 @@
         async function exportConversationFull(options = {}) {
             const doc = resolveDocument(options.document);
             const format = options.format || 'markdown';
-            const conversation = await extractConversationFull({
-                ...options,
-                document: doc,
-                format
-            });
+            if (format !== 'zip') {
+                const conversation = await extractConversationFull({ ...options, document: doc, format });
+                return finishExport(doc, conversation, format, options);
+            }
 
-            return finishExport(doc, conversation, format, options);
+            let done;
+            const archiveOptions = {
+                ...options, document: doc, format: 'markdown', archive: new WeakMap(),
+                conversationId: chatGptConversationId(doc),
+                chatGptAuth: options.chatGptAuth || createChatGptAuth(options)
+            };
+            const conversation = await extractConversationFull({
+                ...archiveOptions,
+                onProgress(event) {
+                    if (event.phase === 'done') done = event;
+                    else emitSafely(options, { ...event, percent: Math.round((event.percent || 0) * 0.6) });
+                }
+            });
+            const archive = conversation.messages.length ? await buildArchive(doc, conversation, archiveOptions) : null;
+            const result = finishExport(doc, conversation, format, options, archive);
+            const missingFiles = archive?.missingFiles.length || 0;
+            emitSafely(options, { ...done, phase: 'done', percent: 100, missingFiles,
+                complete: Boolean(archive && conversation.complete && !missingFiles) });
+            return result;
         }
 
         return {

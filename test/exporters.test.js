@@ -328,6 +328,7 @@ function installUserscriptUi(options = {}) {
     // the busy-state behaviour is about; otherwise record the calls.
     const stubActions = options.engine ? {} : {
         copyLink: async () => calls.push('copy'),
+        exportZip: () => calls.push('zip'),
         exportMarkdown: () => calls.push('markdown'),
         exportPdf: () => calls.push('pdf')
     };
@@ -342,18 +343,19 @@ function installUserscriptUi(options = {}) {
     return { dom, window, calls };
 }
 
-test('userscript integrates Markdown and PDF actions into ChatGPT conversation menus', () => {
+test('userscript offers ZIP first, followed by Markdown and PDF in conversation menus', () => {
     const { window, calls } = installUserscriptUi();
     const menu = window.document.querySelector('#conversation-menu');
     const labels = Array.from(menu.querySelectorAll('[role="menuitem"]')).map(item => item.textContent.trim());
 
-    assert.deepEqual(labels, ['Share', 'Export to Markdown', 'Export to PDF', 'Rename']);
+    assert.deepEqual(labels, ['Share', 'Export all (.zip)', 'Export to Markdown', 'Export to PDF', 'Rename']);
     assert.equal(window.document.querySelector('#chatgpt-export-markdown-btn'), null);
     assert.equal(window.document.querySelector('#chatgpt-export-pdf-btn'), null);
 
+    menu.querySelector('[data-chat-exporter-item="zip"]').click();
     menu.querySelector('[data-chat-exporter-item="markdown"]').click();
     menu.querySelector('[data-chat-exporter-item="pdf"]').click();
-    assert.deepEqual(calls, ['markdown', 'pdf']);
+    assert.deepEqual(calls, ['zip', 'markdown', 'pdf']);
 });
 
 test('userscript injects into a previously mounted menu when ChatGPT reveals it', async () => {
@@ -372,32 +374,31 @@ test('userscript injects into a previously mounted menu when ChatGPT reveals it'
     await new Promise(resolve => window.setTimeout(resolve, 0));
 
     const exportItems = Array.from(menu.querySelectorAll('[data-chat-exporter-item]'));
-    assert.deepEqual(exportItems.map(item => item.textContent), ['Export to Markdown', 'Export to PDF']);
+    assert.deepEqual(exportItems.map(item => item.textContent), ['Export all (.zip)', 'Export to Markdown', 'Export to PDF']);
     assert.ok(exportItems.every(item => !item.id && !item.hasAttribute('aria-controls') && !item.hasAttribute('aria-haspopup')));
     assert.equal(window.document.querySelectorAll('#native-share').length, 1);
 });
 
-test('userscript turns the header Share into a menu with native share, copy, Markdown, and PDF', async () => {
+test('userscript turns the header Share into a menu with native share, copy, ZIP, Markdown, and PDF', async () => {
     const { window, calls } = installUserscriptUi();
     window.document.querySelector('#header-share').click();
 
     const menu = window.document.querySelector('#chat-exporter-share-menu');
     assert.ok(menu);
     const items = Array.from(menu.querySelectorAll('[role="menuitem"]'));
-    assert.deepEqual(items.map(item => item.textContent), ['Share…', 'Copy link', 'Export to Markdown', 'Export to PDF']);
+    assert.deepEqual(items.map(item => item.textContent), ['Share…', 'Copy link', 'Export all (.zip)', 'Export to Markdown', 'Export to PDF']);
 
     items[1].click();
     await Promise.resolve();
     assert.deepEqual(calls, ['copy']);
 
     window.document.body.click();
-    window.document.querySelector('#header-share').click();
-    window.document.querySelector('#chat-exporter-share-menu [role="menuitem"]:nth-child(3)').click();
-    assert.deepEqual(calls, ['copy', 'markdown']);
-
-    window.document.querySelector('#header-share').click();
-    window.document.querySelector('#chat-exporter-share-menu [role="menuitem"]:nth-child(4)').click();
-    assert.deepEqual(calls, ['copy', 'markdown', 'pdf']);
+    for (const format of ['zip', 'markdown', 'pdf']) {
+        window.document.querySelector('#header-share').click();
+        window.document.querySelector(`#chat-exporter-share-menu [data-chat-exporter-item="${format}"]`).click();
+        assert.equal(window.document.querySelector('#chat-exporter-share-menu'), null);
+    }
+    assert.deepEqual(calls, ['copy', 'zip', 'markdown', 'pdf']);
 });
 
 test('userscript Share… item passes the click through to ChatGPT\'s native share', () => {
@@ -486,7 +487,7 @@ test('export items reach a conversation menu whose Share row is hidden on deskto
 
     const menu = window.document.querySelector('#conversation-menu');
     const labels = Array.from(menu.querySelectorAll('[role="menuitem"]')).map(item => item.textContent.trim());
-    assert.deepEqual(labels, ['Share', 'Export to Markdown', 'Export to PDF', 'View files in chat', 'Archive', 'Delete']);
+    assert.deepEqual(labels, ['Share', 'Export all (.zip)', 'Export to Markdown', 'Export to PDF', 'View files in chat', 'Archive', 'Delete']);
 
     const clones = Array.from(menu.querySelectorAll('[data-chat-exporter-item]'));
     assert.ok(clones.every(clone => !clone.className.includes('sm:hidden')),
@@ -494,9 +495,8 @@ test('export items reach a conversation menu whose Share row is hidden on deskto
     assert.ok(clones.every(clone => clone.querySelector('svg')?.getAttribute('viewBox') === '0 0 24 24'),
         'cloned rows carry our glyph inside ChatGPT\'s own svg element');
 
-    clones[0].click();
-    clones[1].click();
-    assert.deepEqual(calls, ['markdown', 'pdf']);
+    clones.forEach(item => item.click());
+    assert.deepEqual(calls, ['zip', 'markdown', 'pdf']);
 });
 
 test('sidebar conversation menus are left alone', () => {
@@ -559,11 +559,11 @@ test('userscript mounts a floating launcher when the account exposes no share co
     const menu = window.document.querySelector('#chat-exporter-share-menu');
     assert.ok(menu, 'the launcher opens the export menu');
     const items = Array.from(menu.querySelectorAll('[role="menuitem"]'));
-    assert.deepEqual(items.map(item => item.textContent), ['Copy link', 'Export to Markdown', 'Export to PDF'],
+    assert.deepEqual(items.map(item => item.textContent), ['Copy link', 'Export all (.zip)', 'Export to Markdown', 'Export to PDF'],
         'Share… is omitted when there is no native share dialog to hand off to');
 
     items[1].click();
-    assert.deepEqual(calls, ['markdown']);
+    assert.deepEqual(calls, ['zip']);
     assert.equal(window.document.querySelector('#chat-exporter-share-menu'), null);
 });
 
@@ -605,52 +605,53 @@ test('userscript builds menu icons without innerHTML so strict CSP pages keep wo
     assert.ok(launcher.querySelector('svg'), 'the launcher renders an SVG icon');
     launcher.click();
     const icons = window.document.querySelectorAll('#chat-exporter-share-menu [role="menuitem"] svg');
-    assert.equal(icons.length, 3);
+    assert.equal(icons.length, 4);
     assert.ok(Array.from(icons).every(icon => icon.namespaceURI === 'http://www.w3.org/2000/svg'));
 });
 
 test('cloned conversation-menu items are relabelled and drop ChatGPT test ids', () => {
     // A localized menu: the share item is found by data-testid, and its label
-    // must still be replaced rather than repeated three times.
+    // must still be replaced on every clone.
     const { window } = installUserscriptUi({ markup: `<!DOCTYPE html>
 <html>
 <body>
     <div id="conversation-menu" role="menu">
-        <button role="menuitem" data-testid="share-chat-menu-item"><span data-testid="share-label">Compartir</span></button>
+        <button role="menuitem" data-testid="share-chat-menu-item" aria-label="Compartir" title="Compartir"><span data-testid="share-label">Compartir</span></button>
     </div>
 </body>
 </html>` });
 
     const clones = Array.from(window.document.querySelectorAll('[data-chat-exporter-item]'));
-    assert.deepEqual(clones.map(item => item.textContent), ['Export to Markdown', 'Export to PDF']);
+    assert.deepEqual(clones.map(item => item.textContent), ['Export all (.zip)', 'Export to Markdown', 'Export to PDF']);
+    assert.ok(clones.every(clone => !clone.hasAttribute('aria-label') && !clone.hasAttribute('title')));
     assert.equal(window.document.querySelectorAll('[data-testid="share-chat-menu-item"]').length, 1);
     assert.equal(window.document.querySelectorAll('[data-testid="share-label"]').length, 1);
 });
 
-test('a running export says so and refuses to start a second sweep', async () => {
-    let started = 0;
+test('an in-flight ZIP export blocks a competing Markdown sweep', async () => {
+    const started = [];
     let release;
     const engineStub = {
-        exportConversationFull: () => {
-            started += 1;
+        exportConversationFull: ({ format }) => {
+            started.push(format);
             return new Promise(resolve => { release = resolve; });
         }
     };
     const { window } = installUserscriptUi({ markup: NO_SHARE_UI_FIXTURE, engine: engineStub });
 
     const launcher = window.document.querySelector('#chat-exporter-launcher');
-    const clickExport = async () => {
+    const clickExport = async format => {
         launcher.click();
-        window.document.querySelector('#chat-exporter-share-menu [role="menuitem"]:nth-child(2)').click();
+        window.document.querySelector(`#chat-exporter-share-menu [data-chat-exporter-item="${format}"]`).click();
         await new Promise(resolve => window.setTimeout(resolve, 0));
     };
 
-    await clickExport();
-    assert.equal(started, 1);
+    await clickExport('zip');
+    assert.deepEqual(started, ['zip']);
     assert.equal(launcher.querySelector('span').textContent, 'Exporting…', 'the launcher shows the sweep is running');
 
-    await clickExport();
-    assert.equal(started, 1, 'a second click does not start a competing sweep');
+    await clickExport('markdown');
+    assert.deepEqual(started, ['zip'], 'a second click does not start a competing sweep');
 
     release({});
     await new Promise(resolve => window.setTimeout(resolve, 0));
@@ -660,10 +661,10 @@ test('a running export says so and refuses to start a second sweep', async () =>
 test('userscript exposes a console fallback for exporting', () => {
     const { window, calls } = installUserscriptUi({ markup: NO_SHARE_UI_FIXTURE });
 
-    assert.equal(typeof window.ChatExporter.markdown, 'function');
+    window.ChatExporter.zip();
     window.ChatExporter.markdown();
     window.ChatExporter.pdf();
-    assert.deepEqual(calls, ['markdown', 'pdf']);
+    assert.deepEqual(calls, ['zip', 'markdown', 'pdf']);
 });
 
 test('userscript leaves an empty chat page alone until it has messages', async () => {
@@ -764,7 +765,7 @@ async function runUserscript(html, options = {}) {
 
 async function exportFromLauncher(window, launcher, downloads) {
     launcher.click();
-    window.document.querySelector('#chat-exporter-share-menu [role="menuitem"]:nth-child(2)').click();
+    window.document.querySelector('#chat-exporter-share-menu [data-chat-exporter-item="markdown"]').click();
     const deadline = Date.now() + 5000;
     while (downloads.length === 0 && Date.now() < deadline) {
         await new Promise(resolve => setTimeout(resolve, 25));
@@ -827,6 +828,31 @@ test('the progress card builds without any HTML injection sink', () => {
     assert.match(node.textContent, /12 lines/);
     card.destroy();
     assert.equal(dom.window.document.getElementById(progressOverlay.CONTAINER_ID), null);
+});
+
+test('the progress card shows each step while assembling the ZIP', () => {
+    const { document } = progressPage().window;
+    const card = progressOverlay.create(document, { linger: false });
+    for (const [phase, label] of [['files', /Downloading attachments/], ['pdf', /Creating PDF/], ['zip', /Packing ZIP/]]) {
+        card.onProgress({ phase, messages: 2 });
+        assert.match(document.getElementById(progressOverlay.CONTAINER_ID).textContent, label);
+    }
+    card.onProgress({ phase: 'done', messages: 2, complete: true });
+    assert.equal(document.getElementById(progressOverlay.CONTAINER_ID), null);
+});
+
+test('the ZIP completion card reports missing files alongside incomplete chat warnings', () => {
+    const { document } = progressPage().window;
+    for (const missingFiles of [1, 2]) {
+        const card = progressOverlay.create(document);
+        card.onProgress({ phase: 'done', messages: 2, complete: false, missingFiles, unreachedMessages: missingFiles - 1 });
+        const text = document.getElementById(progressOverlay.CONTAINER_ID).textContent;
+        assert.match(text, missingFiles === 1 ? /1 file unavailable/ : /2 files unavailable/);
+        assert.match(text, /missing-files\.txt/);
+        assert.doesNotMatch(text, /Export complete/);
+        if (missingFiles > 1) assert.match(text, /never loaded/);
+        card.destroy();
+    }
 });
 
 test('the progress card is never captured as a message by the export it is watching', async () => {

@@ -3,20 +3,30 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ChatGPT Exporter — Export chats to Markdown & PDF (Open-source)</title>
-    <meta name="description" content="Export ChatGPT conversations to Markdown or PDF in one click — no extension needed. Open-source userscripts; preserves code blocks; Gemini supported.">
+    <title>ChatGPT Exporter — Download a chat as ZIP, Markdown or PDF</title>
+    <meta name="description" content="Save one ChatGPT conversation as a ZIP with Markdown, PDF, JSON and available attachments. The open-source exporter builds the archive in your browser.">
     <link rel="canonical" href="https://chatgpt-chat-exporter.vercel.app/chatgpt-exporter">
     <meta property="og:type" content="website">
-    <meta property="og:title" content="ChatGPT Exporter — Export chats to Markdown &amp; PDF (no extension)">
-    <meta property="og:description" content="Open-source userscripts that run in your browser. Export ChatGPT conversations as beautiful Markdown or print-ready PDFs. No extension required.">
+    <meta property="og:title" content="ChatGPT Exporter — Download a chat as ZIP, Markdown or PDF">
+    <meta property="og:description" content="Save one ChatGPT conversation as a ZIP with Markdown, PDF, JSON and available attachments. The open-source exporter builds the archive in your browser.">
     <meta property="og:url" content="https://chatgpt-chat-exporter.vercel.app/chatgpt-exporter">
     <meta property="og:image" content="https://chatgpt-chat-exporter.vercel.app/assets/og/og-chatgpt-exporter.png">
     <meta property="twitter:card" content="summary_large_image">
-    <meta property="twitter:title" content="ChatGPT Exporter — Export chats to Markdown &amp; PDF (no extension)">
-    <meta property="twitter:description" content="Open-source userscripts that run in your browser. Export ChatGPT conversations as beautiful Markdown or print-ready PDFs. No extension required.">
+    <meta property="twitter:title" content="ChatGPT Exporter — Download a chat as ZIP, Markdown or PDF">
+    <meta property="twitter:description" content="Save one ChatGPT conversation as a ZIP with Markdown, PDF, JSON and available attachments. The open-source exporter builds the archive in your browser.">
     <meta property="twitter:image" content="https://chatgpt-chat-exporter.vercel.app/assets/og/og-chatgpt-exporter.png">
     <link rel="stylesheet" href="/assets/css/theme.css" />
     <script src="/assets/js/nav.js" defer></script>
+    <style>
+        @media (min-width: 768px) and (max-width: 1080px) {
+            .nav-links { flex-wrap: wrap; gap: 0.5rem 1rem; }
+        }
+        .table-scroll { overflow-x: auto; }
+        @media (max-width: 480px) {
+            .tabs { max-width: 100%; }
+            .tab { padding-inline: 0.8rem; }
+        }
+    </style>
     
     <!-- Schema Markup -->
     <script type="application/ld+json">
@@ -27,10 +37,10 @@
       "alternateName": "ChatGPT Exporter",
       "applicationCategory": "BrowserApplication",
       "operatingSystem": "Web",
-      "softwareVersion": "0.6.0",
+      "softwareVersion": "1.3.0",
       "license": "https://opensource.org/licenses/MIT",
       "isAccessibleForFree": true,
-      "description": "Export ChatGPT conversations as clean Markdown or print-ready PDF directly from your browser. No extension required. Open-source userscripts; Gemini supported.",
+      "description": "Save one ChatGPT conversation as a ZIP with Markdown, PDF, JSON and available attachments. The open-source exporter builds the archive in your browser.",
       "url": "https://chatgpt-chat-exporter.vercel.app/chatgpt-exporter",
       "sameAs": [
         "https://github.com/rashidazarang/chatgpt-chat-exporter",
@@ -55,7 +65,7 @@
           "name": "How is this different from OpenAI's data export?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "OpenAI's export delivers a ZIP with all history in JSON via email; it's not a per-chat Markdown/PDF export. This exporter saves the current conversation directly from your browser."
+            "text": "OpenAI offers an account export. ChatGPT Exporter saves the conversation you have open, including any attachments it can retrieve."
           }
         },
         {
@@ -71,7 +81,7 @@
           "name": "What formats are supported?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Markdown (.md, or .zip with images), print-ready PDF (via HTML), and HTML; Gemini Markdown is also supported."
+            "text": "Export all (.zip) includes Markdown, PDF, JSON and available attachments. You can also save Markdown alone or with images, HTML, or print-ready HTML. Gemini supports Markdown."
           }
         },
         {
@@ -79,7 +89,7 @@
           "name": "Does it preserve code blocks and formatting?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Yes — code blocks, tables, MathJax/KaTeX equations, and structure are preserved in Markdown, HTML, and PDF-ready exports."
+            "text": "Yes. The Markdown transcript preserves code blocks, tables and equations. The ZIP also includes a PDF for reading and printing."
           }
         },
         {
@@ -87,7 +97,7 @@
           "name": "Is it safe?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "It runs locally in your browser; the code is open-source (MIT)."
+            "text": "The exporter uses your current session to read the conversation and its files from ChatGPT. Files may come from the provider’s CDN. The exporter sends no chat content to this project."
           }
         }
       ]
@@ -114,7 +124,7 @@
                 <a href="/compare/chatgpt-exporter-vs-extensions">Comparison</a>
                 <a href="/guide/export-all-chatgpt-data">Data Export</a>
                 <a href="/docs/chatgpt-exporter">Docs</a>
-                <a class="nav-cta" href="https://greasyfork.org/en/scripts/530789-chatgpt-chat-exporter-markdown?utm_source=site&utm_medium=nav&utm_campaign=chatgpt_exporter">Install Markdown</a>
+                <a class="nav-cta" href="https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/chatgpt-markdown-exporter.user.js">Install exporter</a>
             </nav>
         </div>
     </header>
@@ -122,19 +132,19 @@
         <!-- Hero Section -->
         <div class="hero">
             <h1>ChatGPT Exporter</h1>
-            <p class="subhead">A lightweight, open-source tool to export chats to Markdown & PDF from your browser: clean Markdown, print-ready PDF, proper code blocks — and Gemini support.</p>
+            <p class="subhead">Save one chat as a ZIP with a Markdown transcript, a PDF you can open right away, JSON and available attachments.</p>
             <div class="cta-buttons">
-                <a href="https://greasyfork.org/en/scripts/530789-chatgpt-chat-exporter-markdown?utm_source=site&utm_medium=cta&utm_campaign=chatgpt_exporter" class="cta-button">
+                <a href="https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/chatgpt-markdown-exporter.user.js" class="cta-button">
                     📝 Install Markdown Userscript
                 </a>
-                <a href="https://greasyfork.org/en/scripts/530790-chatgpt-chat-exporter-pdf?utm_source=site&utm_medium=cta&utm_campaign=chatgpt_exporter" class="cta-button">
+                <a href="https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/chatgpt-pdf-exporter.user.js" class="cta-button">
                     📄 Install PDF Userscript
                 </a>
                 <a href="https://github.com/rashidazarang/chatgpt-chat-exporter?utm_source=site&utm_medium=cta&utm_campaign=chatgpt_exporter" class="cta-button secondary">
                     ⭐ View on GitHub
                 </a>
             </div>
-            <p class="note">Works on ChatGPT; Gemini Markdown supported.</p>
+            <p class="note">Install either userscript. Both include <strong>Export all (.zip)</strong> in v1.3.0.</p>
         </div>
 
         <!-- Why This Over Extensions -->
@@ -172,30 +182,30 @@
             <div id="userscript" class="tab-content active">
                 <h3>Userscript Installation (Recommended)</h3>
                 <ol>
-                    <li><strong>Install a userscript manager:</strong> Add Tampermonkey or Violentmonkey to your browser</li>
-                    <li><strong>Install the exporter:</strong> Click the install button above for Markdown or PDF</li>
-                    <li><strong>Open ChatGPT:</strong> Navigate to any conversation</li>
-                    <li><strong>Export:</strong> Click the new export button that appears in the interface</li>
+                    <li>Add Tampermonkey or Violentmonkey to your browser.</li>
+                    <li>Install or update either userscript above, then reload the ChatGPT conversation.</li>
+                    <li>Choose <strong>Export all (.zip)</strong> from the conversation menu, Share menu or floating Export button.</li>
+                    <li>Keep the tab in front while the exporter reads the chat and downloads the archive.</li>
                 </ol>
-                <p>The file is named after your conversation. Markdown with available images downloads as a ZIP containing the document and an <code>images/</code> folder. Extract it to open or copy the individual image files.</p>
+                <p>Extract the ZIP to open the <code>.md</code> and <code>.pdf</code> transcripts. <code>conversation.json</code> contains the visible messages and local attachment references. Keep <code>images/</code> and <code>files/</code> beside the transcript when present. Check <code>missing-files.txt</code> for any files the exporter could not retrieve.</p>
             </div>
             
             <div id="console" class="tab-content">
                 <h3>Console Method (Quick, No Install)</h3>
-                <p>Prefer a bookmark? Try the <a href="/bookmarklets/">self-contained bookmarklet installers</a>.</p>
+                <p>If you have the userscript installed, run <code>ChatExporter.zip()</code> in the conversation tab’s console. For a bookmark, copy the full <a href="https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/public/bookmarklets/chatgpt-zip.txt">chatgpt-zip.txt</a> into a bookmark’s URL field or use the <a href="/bookmarklets/">bookmarklet installer</a>.</p>
                 <ol>
-                    <li><strong>Open ChatGPT:</strong> Navigate to the conversation you want to export</li>
-                    <li><strong>Open Developer Console:</strong> Press F12 or right-click → Inspect → Console</li>
-                    <li><strong>Paste the script:</strong> Copy and paste the exporter code</li>
-                    <li><strong>Press Enter:</strong> Your file downloads immediately</li>
+                    <li>For a one-time export, review and copy the full <a href="https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/exporter-zip.js">exporter-zip.js</a> script.</li>
+                    <li>Open the conversation you want to export, then open Developer Tools and select Console.</li>
+                    <li>Paste the script, press Enter and keep the tab in front until the ZIP downloads.</li>
                 </ol>
-                <p>Perfect for one-time exports. See the <a href="/docs/chatgpt-exporter">full documentation</a> for the console snippet.</p>
+                <p>See the <a href="/docs/chatgpt-exporter#console-method">console guide</a> for individual formats.</p>
             </div>
         </div>
 
         <!-- Formats & Platforms -->
         <div class="section">
             <h2>Supported Formats & Platforms</h2>
+            <div class="table-scroll" role="region" tabindex="0" aria-label="Supported export formats">
             <table class="comparison-table">
                 <tr>
                     <th>Format</th>
@@ -204,16 +214,22 @@
                     <th>Features</th>
                 </tr>
                 <tr>
+                    <td><strong>Export all (.zip)</strong></td>
+                    <td>.zip</td>
+                    <td>Archiving one ChatGPT conversation</td>
+                    <td>Markdown, PDF, JSON and available images, uploads and generated files</td>
+                </tr>
+                <tr>
                     <td><strong>Markdown</strong></td>
                     <td>.md / .zip with images</td>
                     <td>Note-taking apps, version control</td>
                     <td>Clean formatting, code blocks preserved, Obsidian-ready</td>
                 </tr>
                 <tr>
-                    <td><strong>PDF</strong></td>
-                    <td>.pdf</td>
-                    <td>Sharing, archiving, printing</td>
-                    <td>Print-optimized, maintains layout, professional appearance</td>
+                    <td><strong>Export to PDF</strong></td>
+                    <td>.html</td>
+                    <td>Custom print settings</td>
+                    <td>Open the print-ready page and choose Print → Save as PDF</td>
                 </tr>
                 <tr>
                     <td><strong>HTML</strong></td>
@@ -228,17 +244,18 @@
                     <td>Markdown export for Gemini chats (v0.4+)</td>
                 </tr>
             </table>
+            </div>
         </div>
 
         <!-- Privacy & Security -->
         <div class="section">
             <h2>🔐 Privacy & Security</h2>
-            <p><strong>No conversation content is sent to this project.</strong> The exporter runs in your browser and can read ChatGPT conversation, research, and image records through your existing session. Images may be downloaded from the provider’s CDN.</p>
+            <p><strong>No conversation content is sent to this project.</strong> Your browser uses your signed-in session to read the ChatGPT conversation, research, images and attachments. It may download files from the provider’s CDN.</p>
             <ul>
                 <li>✅ <strong>100% Local Processing:</strong> All export operations happen in your browser</li>
                 <li>✅ <strong>Open Source (MIT):</strong> <a href="https://github.com/rashidazarang/chatgpt-chat-exporter">Review every line of code</a></li>
                 <li>✅ <strong>No Analytics:</strong> Zero tracking, no telemetry, no data collection</li>
-                <li>✅ <strong>No Network Requests:</strong> Works offline once installed</li>
+                <li>Review the ZIP before sharing. It can contain private files as well as messages.</li>
             </ul>
         </div>
 
@@ -246,6 +263,7 @@
         <div class="section">
             <h2>ChatGPT Exporter vs OpenAI's Built-in Export</h2>
             <p>OpenAI offers an account-level data export, but it's designed for different use cases:</p>
+            <div class="table-scroll" role="region" tabindex="0" aria-label="Conversation and account exports">
             <table class="comparison-table">
                 <tr>
                     <th>Feature</th>
@@ -259,12 +277,12 @@
                 </tr>
                 <tr>
                     <td>Format</td>
-                    <td>Markdown, PDF, HTML</td>
+                    <td>ZIP with Markdown, PDF, JSON and available files, plus individual export options</td>
                     <td>JSON in ZIP file</td>
                 </tr>
                 <tr>
                     <td>Speed</td>
-                    <td>Instant download</td>
+                    <td>Browser download once the chat and files are ready</td>
                     <td>Email delivery (can take time)</td>
                 </tr>
                 <tr>
@@ -273,6 +291,7 @@
                     <td>Archive, account transfer, compliance</td>
                 </tr>
             </table>
+            </div>
             <p>Learn more: <a href="/guide/export-all-chatgpt-data">How to export all your ChatGPT data</a></p>
         </div>
 
@@ -282,7 +301,7 @@
             
             <div class="faq-item">
                 <div class="faq-question">How is this different from OpenAI's data export?</div>
-                <div class="faq-answer">OpenAI's export delivers a ZIP with all history in JSON via email; it's not a per-chat Markdown/PDF export. ChatGPT Exporter saves the current conversation directly from your browser in readable formats.</div>
+                <div class="faq-answer">OpenAI offers an account export. ChatGPT Exporter saves the conversation you have open, including any attachments it can retrieve.</div>
             </div>
 
             <div class="faq-item">
@@ -292,17 +311,17 @@
 
             <div class="faq-item">
                 <div class="faq-question">What formats are supported?</div>
-                <div class="faq-answer">Markdown (.md, or .zip with images), print-ready PDF (via HTML), HTML (.html), and Gemini Markdown are all supported.</div>
+                <div class="faq-answer">Export all (.zip) includes Markdown, PDF, JSON and available attachments. You can also save Markdown alone or with images, HTML, or print-ready HTML. Gemini supports Markdown.</div>
             </div>
 
             <div class="faq-item">
                 <div class="faq-question">Does it preserve code blocks and formatting?</div>
-                <div class="faq-answer">Yes — code blocks and structure are preserved in both Markdown and PDF exports with proper syntax highlighting.</div>
+                <div class="faq-answer">Yes. The Markdown transcript preserves code blocks, tables and equations. The ZIP also includes a PDF for reading and printing.</div>
             </div>
 
             <div class="faq-item">
                 <div class="faq-question">Is it safe?</div>
-                <div class="faq-answer">It runs in your browser, with authenticated reads from ChatGPT and optional image downloads from the provider’s CDN. It sends no conversation content to this project. The code is open-source (MIT license) and can be reviewed on GitHub.</div>
+                <div class="faq-answer">The exporter uses your current session to read the conversation and its files from ChatGPT. Files may come from the provider’s CDN. The exporter sends no chat content to this project.</div>
             </div>
 
             <div class="faq-item">
@@ -321,7 +340,7 @@
                 <a href="https://greasyfork.org/en/scripts/530790-chatgpt-chat-exporter-pdf">PDF Script</a> • 
                 <a href="https://github.com/rashidazarang/chatgpt-chat-exporter/releases">Release Notes</a>
             </p>
-            <p><small>Version 0.6.0 • MIT License • Last updated: May 2026</small></p>
+            <p><small>Version 1.3.0 • MIT License</small></p>
         </div>
     </div>
 

@@ -1,12 +1,14 @@
 # ChatGPT Chat Exporter
 
-[![Version](https://img.shields.io/badge/version-1.2.4-blue.svg)](https://github.com/rashidazarang/chatgpt-chat-exporter/releases)
+[![Version](https://img.shields.io/badge/version-1.3.0-blue.svg)](https://github.com/rashidazarang/chatgpt-chat-exporter/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![CI](https://github.com/rashidazarang/chatgpt-chat-exporter/actions/workflows/ci.yml/badge.svg)](https://github.com/rashidazarang/chatgpt-chat-exporter/actions/workflows/ci.yml)
 
-Export your **ChatGPT** and **Google Gemini** conversations as clean, readable **Markdown**, **HTML**, or **print-ready PDF** files — with faithful sender labels, code blocks, tables, math, and formatting.
+**Save the open ChatGPT conversation in one ZIP.** Install [either userscript](#method-1-install-as-userscript-recommended), refresh the chat and choose **Export all (.zip)**. For a one-time export, run [exporter-zip.js](exporter-zip.js) in the browser console.
 
-No install, no server, no account: everything runs locally in your browser.
+Even a text-only chat gives you a Markdown transcript, a searchable PDF and `conversation.json`. Extract the archive before opening the Markdown so its links to `images/` and `files/` work. If the exporter cannot retrieve a requested file, the ZIP includes `missing-files.txt`.
+
+The archive is built in your browser using your current ChatGPT session. You can still export individual formats or use the Gemini Markdown exporter.
 
 ![ChatGPT Chat Exporter in action](demo/demo.gif)
 
@@ -39,7 +41,7 @@ No install, no server, no account: everything runs locally in your browser.
    - [Violentmonkey](https://violentmonkey.github.io/) (Chrome, Firefox)
    - [Greasemonkey](https://addons.mozilla.org/en-US/firefox/addon/greasemonkey/) (Firefox)
 
-2. Install either userscript. Both installers expose Markdown and PDF export actions, so existing installations keep working without needing both scripts:
+2. Install either userscript. Both include all three actions. If one is already installed, update it to **v1.3.0** and refresh ChatGPT.
 
    **From GitHub (canonical):**
    - [Markdown Exporter](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/chatgpt-markdown-exporter.user.js)
@@ -49,13 +51,11 @@ No install, no server, no account: everything runs locally in your browser.
    - [Markdown Exporter](https://greasyfork.org/en/scripts/530789-chatgpt-chat-exporter-markdown)
    - [PDF Exporter](https://greasyfork.org/en/scripts/530790-chatgpt-chat-exporter-pdf)
 
-   Both sources serve the same code and update automatically. The GreasyFork
-   listing was stale before v1.1.0 (issue #34); if an installed copy reports a
-   version below 1.1.0, update it or reinstall from either link above.
+   Check the installed version in your userscript manager. If the mirror is behind, install the GitHub version.
 
-3. Open a ChatGPT conversation, then either:
-   - Open the conversation's **•••** menu and choose **Export to Markdown** or **Export to PDF**.
-   - Click the header **Share** button and choose **Share…**, **Copy link**, **Export to Markdown**, or **Export to PDF**.
+3. Open the conversation you want to keep.
+   - Open the **•••** menu and choose **Export all (.zip)**. The standalone Markdown and PDF options are still available.
+   - You can also choose **Export all (.zip)** from the header **Share** menu.
    - If your account has no Share control at all (sharing disabled by an enterprise policy, for example), a floating **Export** button appears in the bottom-right corner with the same options.
 
 ### Method 2: Browser Console
@@ -63,13 +63,16 @@ No install, no server, no account: everything runs locally in your browser.
 1. Open a conversation in ChatGPT
 2. Open DevTools → Console (`F12` or `Cmd+Option+J`)
 3. Paste the contents of the exporter you want and press Enter:
+   - **Complete ZIP** with Markdown, PDF, JSON and available files — [exporter-zip.js](exporter-zip.js)
    - **Markdown (.md, or .zip with images):** [exporter-markdown.js](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/exporter-markdown.js)
    - **HTML (.html):** [exporter-html.js](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/exporter-html.js)
    - **PDF (print-ready HTML):** [exporter-pdf.js](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/exporter-pdf.js)
    - To omit ChatGPT's per-answer reasoning/progress blocks, change `const INCLUDE_REASONING = true` to `false` before pasting.
 4. The file downloads automatically, named after your conversation title
 
-For a Markdown ZIP, extract it and keep the `.md` file beside its `images/` folder. Open the Markdown in a viewer that supports local images; every image is also a normal file you can open or copy. Text-only conversations still download as a single `.md` file. Images whose bytes are unavailable retain their remote link or a readable placeholder.
+With a userscript installed, you can also run `ChatExporter.zip()`. The ZIP covers the active conversation branch. It uses the stored record when available and falls back to reading the page. Keep the tab in the foreground. See the [format guide](docs/EXPORTER_GUIDE.md) for file limits and troubleshooting.
+
+For a standalone Markdown ZIP, extract it and keep the `.md` file beside its `images/` folder. Open the Markdown in a viewer that supports local images; every image is also a normal file you can open or copy. Text-only conversations still download as a single `.md` file. Images whose bytes are unavailable retain their remote link or a readable placeholder.
 
 ### Google Gemini
 
@@ -79,7 +82,7 @@ For a Markdown ZIP, extract it and keep the `.md` file beside its `images/` fold
 
 ### Method 3: Bookmarklet
 
-1. Open the bookmarklet for the export you want and copy all of its text: ChatGPT → [Markdown](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/public/bookmarklets/chatgpt-markdown.txt), [HTML](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/public/bookmarklets/chatgpt-html.txt) or [PDF](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/public/bookmarklets/chatgpt-pdf.txt), or Gemini → [Markdown](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/public/bookmarklets/gemini-markdown.txt).
+1. Open the bookmarklet for the export you want and copy all of its text: ChatGPT → [Export all (.zip)](public/bookmarklets/chatgpt-zip.txt), [Markdown](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/public/bookmarklets/chatgpt-markdown.txt), [HTML](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/public/bookmarklets/chatgpt-html.txt) or [PDF](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/public/bookmarklets/chatgpt-pdf.txt), or Gemini → [Markdown](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/public/bookmarklets/gemini-markdown.txt).
 2. Create a bookmark (bookmark any page, then edit it), paste that text as its URL, and name it, for example, "Export chat".
 3. Open a conversation and click the bookmark.
 
@@ -91,7 +94,7 @@ Each bookmark contains the whole exporter (over 100,000 characters) and never lo
 
 ## Browser compatibility
 
-Chromium, Firefox, and WebKit CI exercise every shipped console bundle, both userscripts, all four bookmarklets, real downloads, rich ChatGPT/Gemini fixtures, strict CSP/Trusted Types, app-backed research, and a 1,243-message payload. See [coverage and limits](docs/COMPATIBILITY.md). WebKit coverage does not verify Safari userscript managers or mobile installation.
+Chromium, Firefox, and WebKit CI exercise every shipped console bundle, both userscripts, all five bookmarklets, real downloads, rich ChatGPT/Gemini fixtures, strict CSP/Trusted Types, app-backed research, and a 1,243-message payload. See [coverage and limits](docs/COMPATIBILITY.md). WebKit coverage does not verify Safari userscript managers or mobile installation.
 
 ## 🖼️ Demo
 
@@ -101,7 +104,14 @@ Chromium, Firefox, and WebKit CI exercise every shipped console bundle, both use
 
 ---
 
-## 🔧 What's New in v1.2.5
+## 🔧 What's New in v1.3.0
+
+- **Export all (.zip)** downloads the transcript in three formats together with accessible uploads, generated files and images. The PDF opens directly. Files with the same name stay separate.
+- The ZIP progress indicator reports missing files. The page reader also binds the window timer on browsers that require it ([#61](https://github.com/rashidazarang/chatgpt-chat-exporter/issues/61), also addressed in [#64](https://github.com/rashidazarang/chatgpt-chat-exporter/pull/64)).
+
+[Release notes](temporal/release-notes-v1.3.0.md)
+
+### v1.2.5
 
 - 🧩 **GPT-6 interface replies export as text, not source code.** A reply shown as choices, buttons or link cards no longer writes `<radio-group>`, `{@body …}` or click handlers into the `.md` file. The export uses the Markdown version ChatGPT stores for the reply, or converts the interface itself: options become a list, links and citations become links, and code and maths are kept. Ordinary replies are unchanged ([#47](https://github.com/rashidazarang/chatgpt-chat-exporter/issues/47)).
 
@@ -368,8 +378,10 @@ All exporters are generated from a single, tested engine:
 
 ```
 src/extraction-engine.js     ← canonical source (edit this)
+src/archive-pdf.js           ← searchable PDF for ZIP exports
 src/userscript-ui.js         ← native ChatGPT menu integration
 scripts/build-exporters.js   ← generates the files below
+├── exporter-zip.js              ChatGPT → ZIP (console)
 ├── exporter-markdown.js         ChatGPT → Markdown (console)
 ├── exporter-html.js             ChatGPT → HTML (console)
 ├── exporter-pdf.js              ChatGPT → print-ready HTML (console)
@@ -395,12 +407,13 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/EXPORTER_GUIDE.md](docs/EXPORTE
 
 ## 🔐 Privacy & Security
 
-- No conversation content is sent to this project. ChatGPT exports read the current conversation and available research/file records using your signed-in session. Signed image downloads may contact the provider’s CDN without forwarding ChatGPT credentials. Remote image fallbacks can contact their original hosts when an export is opened. See [SECURITY.md](SECURITY.md).
+- No conversation content is sent to this project. ChatGPT exports read the current conversation and available research/file records using your signed-in session. Signed file downloads may contact the provider’s CDN without forwarding ChatGPT credentials. Remote image fallbacks can contact their original hosts when an export is opened. See [SECURITY.md](SECURITY.md).
 - Exports **omit your exact conversation URL** by default (the engine supports `includeSourceUrl: true` for explicit opt-in)
 - HTML/PDF output escapes all conversation content; unsafe link schemes (`javascript:`, `data:`) are never exported as links
 
 ## ❓ Troubleshooting
 
+- **Only a `.md` file downloaded** — select **Export all (.zip)** or run `exporter-zip.js`. Older copied scripts and bookmarks need to be replaced. Check `ChatExporterEngine.version` after a refresh.
 - **"No messages found"** — the site's DOM may have changed. Update to the latest exporter version; if it persists, paste **[selector-doctor.js](selector-doctor.js)** into the same console — it reports which selectors still match on that page — and [open an issue](https://github.com/rashidazarang/chatgpt-chat-exporter/issues) with a redacted report, your browser, and a description of the page. Remove conversation titles, URLs, and other private details first.
 - **Long conversation exports only a fragment, or turns come out in the wrong order** — update to v1.2.0 or later. ChatGPT Markdown first downloads the stored conversation, allowing up to 60 seconds per request; watch the progress card. If it falls back to scrolling, keep the tab visible. Advanced callers can set `conversationFetchTimeout` and `conversationMaxDuration` on `ChatExporterEngine.exportConversationFull(...)`; optional enrichment uses `metadataFetchTimeout` / `metadataMaxDuration`. An incomplete file carries a warning inside the export.
 - **`GET https://chatgpt.com/backend-api/conversation/… 404 (Not Found)` in the console** — fixed in **v0.9.3**; update your copy of the exporter. ChatGPT reports a request that lacks the app's bearer token as a 404 rather than a 401, and versions before v0.9.3 only retried with the token after a 401, so the retry never ran. The export itself was never affected — only the optional per-turn metadata (timestamps, attachment names, reasoning recaps) was lost. If v0.9.3 still can't read it, the console now says why: signed out, refused, or a conversation with no stored copy (a temporary chat, a shared link, or a deleted conversation).

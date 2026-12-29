@@ -5,6 +5,7 @@ const { version } = require('../package.json');
 const root = path.resolve(__dirname, '..');
 const check = process.argv.includes('--check');
 const entries = [
+    ['chatgpt-zip', 'ChatGPT → Export all (.zip)', 'exporter-zip.js'],
     ['chatgpt-markdown', 'ChatGPT → Markdown', 'exporter-markdown.js'],
     ['chatgpt-html', 'ChatGPT → HTML', 'exporter-html.js'],
     ['chatgpt-pdf', 'ChatGPT → PDF', 'exporter-pdf.js'],

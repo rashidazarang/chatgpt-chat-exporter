@@ -14,7 +14,7 @@ test('diagnostics and every userscript report the package version', () => {
     }
 });
 
-for (const id of ['chatgpt-markdown', 'chatgpt-html', 'chatgpt-pdf', 'gemini-markdown']) {
+for (const id of ['chatgpt-zip', 'chatgpt-markdown', 'chatgpt-html', 'chatgpt-pdf', 'gemini-markdown']) {
     test(`${id} bookmarklet executes its embedded exporter and downloads without loading code`, { timeout: 5000 }, async t => {
         const gemini = id.startsWith('gemini');
         const dom = new JSDOM(`<title>Bookmark audit</title><main>${gemini
@@ -24,8 +24,8 @@ for (const id of ['chatgpt-markdown', 'chatgpt-html', 'chatgpt-pdf', 'gemini-mar
         t.after(() => dom.window.close());
         const blobs = [];
         const downloads = [];
-        dom.window.Blob = class { constructor(parts) { blobs.push(parts.join('')); } };
-        dom.window.URL.createObjectURL = () => 'blob:fixture';
+        dom.window.Blob = Blob;
+        dom.window.URL.createObjectURL = blob => { blobs.push(blob); return 'blob:fixture'; };
         dom.window.URL.revokeObjectURL = () => {};
         dom.window.HTMLAnchorElement.prototype.click = function () { downloads.push(this.download); };
         dom.window.fetch = () => { throw new Error('No code or payload fetch expected for this fixture'); };
@@ -35,10 +35,11 @@ for (const id of ['chatgpt-markdown', 'chatgpt-html', 'chatgpt-pdf', 'gemini-mar
         assert.equal(dom.window.eval(code), undefined, 'bookmark must not replace the document');
         for (let attempt = 0; attempt < 150 && !downloads.length; attempt++) await new Promise(resolve => setTimeout(resolve, 10));
         assert.equal(downloads.length, 1);
-        assert.match(blobs[0], /Hello there/);
-        assert.match(blobs[0], /Testing export/);
+        const content = await blobs[0].text();
+        assert.match(content, /Hello there/);
+        assert.match(content, /Testing export/);
         assert.equal(dom.window.document.title, 'Bookmark audit');
-        assert.match(downloads[0], id.endsWith('markdown') ? /\.md$/ : /\.html$/);
+        assert.match(downloads[0], id.endsWith('zip') ? /\.zip$/ : id.endsWith('markdown') ? /\.md$/ : /\.html$/);
         assert.equal(dom.window.document.querySelector('script[src]'), null);
     });
 }

@@ -13,7 +13,7 @@
 
     const MENU_ID = 'chat-exporter-share-menu';
     const LAUNCHER_ID = 'chat-exporter-launcher';
-    const NATIVE_ITEM_ATTRIBUTE = 'data-chat-exporter-item';
+    const EXPORT_ITEM_ATTRIBUTE = 'data-chat-exporter-item';
     const INSTALL_FLAG = '__CHAT_EXPORTER_UI_INSTALLED__';
 
     // Milliseconds to let ChatGPT finish rendering its header before deciding
@@ -34,6 +34,10 @@
         link: [
             ['path', { d: 'M10 13a5 5 0 0 0 7.1.1l2-2A5 5 0 0 0 12 4l-1.1 1.1' }],
             ['path', { d: 'M14 11a5 5 0 0 0-7.1-.1l-2 2A5 5 0 0 0 12 20l1.1-1.1' }]
+        ],
+        zip: [
+            ['path', { d: 'M3 4h18v4H3z' }],
+            ['path', { d: 'M5 8v12h14V8M10 12h4' }]
         ],
         markdown: [
             ['path', { d: 'M4 6h16v12H4z' }],
@@ -80,6 +84,15 @@
         doc.getElementById(MENU_ID)?.remove();
     }
 
+    // Both the native menu and the launcher offer the full download first.
+    function exportOptions(actions) {
+        return [
+            ['zip', 'Export all (.zip)', actions.exportZip],
+            ['markdown', 'Export to Markdown', actions.exportMarkdown],
+            ['pdf', 'Export to PDF', actions.exportPdf]
+        ];
+    }
+
     function createMenuItem(doc, label, icon, action) {
         const item = doc.createElement('button');
         item.type = 'button';
@@ -120,6 +133,7 @@
         menu.setAttribute('aria-label', 'Conversation export options');
         menu.style.cssText = [
             'position:fixed', 'z-index:100000', 'min-width:210px', 'padding:6px',
+            'max-height:calc(100vh - 16px)', 'overflow-y:auto', 'box-sizing:border-box',
             'border:1px solid var(--border-light, rgba(127,127,127,.22))',
             'border-radius:12px', 'background:var(--main-surface-primary, #fff)',
             'color:var(--text-primary, #111)',
@@ -147,13 +161,13 @@
                     item.querySelector('span').textContent = 'Copy failed';
                 }
             }),
-            createMenuItem(doc, 'Export to Markdown', ICONS.markdown, () => {
-                closeShareMenu(doc);
-                actions.exportMarkdown();
-            }),
-            createMenuItem(doc, 'Export to PDF', ICONS.pdf, () => {
-                closeShareMenu(doc);
-                actions.exportPdf();
+            ...exportOptions(actions).map(([format, label, action]) => {
+                const item = createMenuItem(doc, label, ICONS[format], () => {
+                    closeShareMenu(doc);
+                    action();
+                });
+                item.setAttribute(EXPORT_ITEM_ATTRIBUTE, format);
+                return item;
             })
         );
 
@@ -181,7 +195,7 @@
     }
 
     function stripIdentity(item) {
-        for (const attribute of ['data-state', 'id', 'aria-controls', 'aria-expanded', 'aria-haspopup', 'data-testid', 'data-test-id']) {
+        for (const attribute of ['data-state', 'id', 'aria-controls', 'aria-expanded', 'aria-haspopup', 'aria-label', 'aria-labelledby', 'title', 'data-testid', 'data-test-id']) {
             item.removeAttribute(attribute);
         }
         // Nested ids and test ids would make ChatGPT's own queries pick up our
@@ -211,12 +225,12 @@
         return true;
     }
 
-    function cloneNativeItem(doc, template, label, format, action) {
+    function cloneNativeItem(doc, template, format, label, action) {
         const item = template.cloneNode(true);
-        item.setAttribute(NATIVE_ITEM_ATTRIBUTE, format);
+        item.setAttribute(EXPORT_ITEM_ATTRIBUTE, format);
         stripIdentity(item);
         replaceItemLabel(doc, item, label);
-        replaceItemIcon(doc, item, format === 'pdf' ? ICONS.pdf : ICONS.markdown);
+        replaceItemIcon(doc, item, ICONS[format]);
         item.addEventListener('click', event => {
             event.preventDefault();
             event.stopPropagation();
@@ -275,7 +289,7 @@
     function injectConversationMenuItems(doc, root, actions) {
         const menus = findMenus(root).filter(isVisible);
         for (const menu of menus) {
-            if (menu.querySelector(`[${NATIVE_ITEM_ATTRIBUTE}]`)) continue;
+            if (menu.querySelector(`[${EXPORT_ITEM_ATTRIBUTE}]`)) continue;
 
             const shareItem = findShareItem(menu);
             if (!shareItem) continue;
@@ -284,24 +298,9 @@
             const template = findCloneTemplate(menu, shareItem);
             if (!template) continue;
 
-            const markdownItem = cloneNativeItem(
-                doc,
-                template,
-                'Export to Markdown',
-                'markdown',
-                actions.exportMarkdown
-            );
-            const pdfItem = cloneNativeItem(
-                doc,
-                template,
-                'Export to PDF',
-                'pdf',
-                actions.exportPdf
-            );
             // Anchored to Share so exports keep their place in the list even
             // when Share itself is hidden.
-            shareItem.insertAdjacentElement('afterend', pdfItem);
-            shareItem.insertAdjacentElement('afterend', markdownItem);
+            shareItem.after(...exportOptions(actions).map(option => cloneNativeItem(doc, template, ...option)));
         }
     }
 
@@ -452,6 +451,7 @@
         };
         const actions = {
             copyLink: options.copyLink || (() => doc.defaultView.navigator.clipboard.writeText(doc.defaultView.location.href)),
+            exportZip: options.exportZip || (() => exportSafely('zip')),
             exportMarkdown: options.exportMarkdown || (() => exportSafely('markdown')),
             exportPdf: options.exportPdf || (() => exportSafely('pdf')),
             openNativeShare: options.openNativeShare || (() => {
@@ -558,6 +558,7 @@
         // piece of ChatGPT UI we hook into disappears.
         try {
             doc.defaultView.ChatExporter = {
+                zip: () => actions.exportZip(),
                 markdown: () => actions.exportMarkdown(),
                 pdf: () => actions.exportPdf(),
                 showLauncher: () => {

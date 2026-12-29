@@ -11,7 +11,8 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function buildChatExporterEngine() {
     'use strict';
 
-    const ENGINE_VERSION = '1.2.5';
+    const ENGINE_VERSION = '1.3.0';
+    const renderArchivePdf = typeof module !== 'undefined' && module.exports ? require('./archive-pdf') : globalThis.renderArchivePdf;
 
     // Pixels of slack when deciding the scroll container has reached its end.
     const BOTTOM_TOLERANCE = 4;
@@ -1410,6 +1411,7 @@
 
         annotatePreWrapElements(element, clone);
         const mediaSources = annotateMediaSources(element, clone, options.imageBudget || createImageBudget(options));
+        if (options.pageFiles) collectPageFiles(clone, options.pageFiles);
         const citations = collectCitations(clone);
         processSourceReferences(clone, format, replacements);
         // Cards implemented as buttons disappear with the rest of the UI if
@@ -1592,11 +1594,12 @@
         const key = messageKey(messageElement, provider, state.container);
         if (state.seen.has(key)) return true;
         const contentRoot = selectContentRoot(messageElement, provider);
+        const pageFiles = state.archive && provider.id === 'chatgpt' ? [] : null;
         const content = serializeMessageContent(contentRoot, format, {
-            stripMessageMetadata: true, imageBudget: state.imageBudget
+            stripMessageMetadata: true, imageBudget: state.imageBudget, pageFiles
         });
         // Empty mounted turns stay eligible for a later capture.
-        if (!normalizeWhitespace(content)) return false;
+        if (!normalizeWhitespace(content) && !pageFiles?.length) return false;
         state.seen.add(key);
 
         const index = state.messages.length;
@@ -1612,6 +1615,12 @@
             order: conversationOffset(messageElement, state.container, provider)
         };
         if (messageId) message.providerMessageId = messageId;
+        if (pageFiles) {
+            state.archive.set(message, {
+                messageId: providerIds(messageId)[0],
+                descriptors: pageFiles
+            });
+        }
         if (timestamp) Object.assign(message, timestamp);
         state.messages.push(message);
         state.lines = (state.lines || 0) + String(content).split('\n').length;
@@ -2012,6 +2021,7 @@
         const root = { name: '', attributes: new Map(), children: [] };
         const stack = [root];
         const closers = dilCodeSpanClosers(source);
+        const downloads = new Set();
         let evidence = false;
         let text = '';
         let at = 0;
@@ -2102,6 +2112,12 @@
                         const region = source.slice(at + tag[0].length, end - 1);
                         flush();
                         if (isDilEvidence(name, region)) evidence = true;
+                        if (name === 'button' || name === 'Link') {
+                            // Only literal sandbox destinations, never executable expressions.
+                            for (const hit of region.matchAll(/["'](sandbox:(?:\/\/[\w.-]+)?\/mnt\/data\/[^"'\r\n]+)["']/g)) {
+                                downloads.add(hit[1]);
+                            }
+                        }
                         const element = { name, attributes: dilAttributes(region), children: [] };
                         top().children.push(element);
                         at = end;
@@ -2127,7 +2143,7 @@
         }
 
         flush();
-        return { nodes: root.children, evidence };
+        return { nodes: root.children, evidence, downloads };
     }
 
     // Lift the indentation layout gave a block of text, keeping each line's
@@ -2717,12 +2733,13 @@
         };
 
         (Array.isArray(message?.metadata?.attachments) ? message.metadata.attachments : []).forEach(attachment => {
-            const fileId = attachment?.id || attachment?.file_id || '';
+            const fileId = attachment?.id || attachment?.file_id || attachment?.library_file_id || '';
             const mimeType = String(attachment?.mime_type || attachment?.content_type || '');
             add({
                 kind: /^image\//i.test(mimeType) ? 'image' : 'file',
                 fileId: String(fileId || ''),
-                name: String(attachment?.name || attachment?.filename || fileId || ''),
+                name: String(attachment?.name || attachment?.filename || attachment?.file_name || fileId || ''),
+                ...(attachment?.library_file_id ? { libraryFileId: String(attachment.library_file_id) } : {}),
                 mimeType
             });
         });
@@ -3206,10 +3223,8 @@
         }
     }
 
-    async function readImageBody(response, maxBytes) {
+    async function readFileBody(response, maxBytes) {
         if (!response.ok) return null;
-        const contentType = String(response.headers?.get?.('content-type') || '');
-        if (/application\/json/i.test(contentType)) return readJsonBody(response);
         const declaredSize = Number(response.headers?.get?.('content-length') || 0);
         if (declaredSize > maxBytes) {
             await response.body?.cancel?.();
@@ -3248,25 +3263,43 @@
         return bytes.byteLength <= maxBytes ? bytes : null;
     }
 
-    async function fetchEmbeddedImage(doc, descriptor, options) {
-        if (!descriptor.fileId) return null;
+    // The first request can be either an API envelope or the actual file.
+    // Preserve a direct JSON upload byte-for-byte. The signed second request
+    // is always a file, so it can never supply another download URL.
+    async function readDownloadResponse(response, maxBytes, expectsJson) {
+        const type = response.headers?.get?.('content-type') || '';
+        if (!/application\/json/i.test(type) || /attachment/i.test(response.headers?.get?.('content-disposition') || '')) {
+            return readFileBody(response, maxBytes);
+        }
+        if (!response.arrayBuffer && !response.body?.getReader) return readJsonBody(response);
+        const envelopeLimit = 128 * 1024;
+        const bytes = await readFileBody(response, expectsJson ? Math.max(maxBytes, envelopeLimit) : envelopeLimit);
+        if (!bytes) return null;
+        if (bytes.length > envelopeLimit) return bytes;
+        const json = JSON.parse(new TextDecoder().decode(bytes));
+        if (expectsJson && !json?.download_url && !json?.downloadUrl && json?.status !== 'error' && !json?.error_code) return bytes;
+        return json;
+    }
+
+    async function fetchChatFile(doc, endpoint, options, maxBytes, descriptor) {
+        const expectsJson = /\.json$/i.test(descriptor?.name) || /application\/json/i.test(descriptor?.mimeType);
         let timeout = attachmentRequestTimeout(doc, options);
         if (timeout <= 0) return null;
-        const maxBytes = options.maxEmbeddedImageBytes ?? MAX_EMBEDDED_IMAGE_BYTES;
-        const endpoint = `/backend-api/files/download/${encodeURIComponent(descriptor.fileId)}?inline=true`;
         // The same private API behind the same session: without the bearer
         // token this hands back the signed-out shape rather than the file.
         let response = await fetchWithTimeout(doc, endpoint, {
             headers: chatGptAuthHeaders(options.chatGptAuth)
-        }, timeout, response => readImageBody(response, maxBytes));
+        }, timeout, response => readDownloadResponse(response, maxBytes, expectsJson));
         if (!response?.ok) return null;
 
         let contentType = String(response.headers?.get?.('content-type') || '');
-        if (/application\/json/i.test(contentType)) {
+        let fileName = '';
+        if (/application\/json/i.test(contentType) && !(response.body instanceof Uint8Array)) {
             const metadata = response.body;
             // This endpoint reports failure as HTTP 200 with an error envelope,
             // so response.ok says nothing about whether a file came back.
-            if (metadata?.status === 'error') return null;
+            if (metadata?.status === 'error' || Number(metadata?.file_size_bytes) > maxBytes) return null;
+            fileName = String(metadata?.file_name || '');
             const downloadUrl = metadata?.download_url || metadata?.downloadUrl || metadata?.url;
             if (!downloadUrl || !isSafeRemoteImageSource(downloadUrl) || new URL(downloadUrl).protocol !== 'https:') return null;
 
@@ -3278,20 +3311,31 @@
             if (timeout <= 0) return null;
             response = await fetchWithTimeout(doc, downloadUrl, sameOrigin
                 ? { credentials: 'include', headers: chatGptAuthHeaders(options.chatGptAuth) }
-                : { credentials: 'omit', redirect: 'follow' }, timeout, response => readImageBody(response, maxBytes));
+                : { credentials: 'omit', redirect: 'follow' }, timeout, response => readFileBody(response, maxBytes));
             if (!response?.ok) return null;
-            contentType = String(response.headers?.get?.('content-type') || '');
+            contentType = String(response.headers?.get?.('content-type') || metadata.mime_type || '');
+            if (/application\/json/i.test(contentType) && !expectsJson && !/\.json$/i.test(fileName)) return null;
         }
 
-        const mimeType = contentType && !/^application\/octet-stream(?:;|$)/i.test(contentType)
-            ? imageMimeType(contentType) : imageMimeType(descriptor.mimeType);
-        if (!mimeType) return null;
         const declaredSize = Number(response.headers?.get?.('content-length') || 0);
         if (declaredSize > maxBytes) return null;
 
         const bytes = response.body;
         if (!(bytes instanceof Uint8Array)) return null;
-        if (bytes.byteLength === 0 || bytes.byteLength > maxBytes) return null;
+        if (bytes.byteLength > maxBytes) return null;
+        return { bytes, contentType, fileName };
+    }
+
+    async function fetchEmbeddedImage(doc, descriptor, options) {
+        if (!descriptor.fileId) return null;
+        const maxBytes = options.maxEmbeddedImageBytes ?? MAX_EMBEDDED_IMAGE_BYTES;
+        const endpoint = `/backend-api/files/download/${encodeURIComponent(descriptor.fileId)}?inline=true`;
+        const file = await fetchChatFile(doc, endpoint, options, maxBytes);
+        if (!file?.bytes.length) return null;
+        const { bytes, contentType } = file;
+        const mimeType = contentType && !/^application\/octet-stream(?:;|$)/i.test(contentType)
+            ? imageMimeType(contentType) : imageMimeType(descriptor.mimeType);
+        if (!mimeType) return null;
         const dataUrl = bytesToDataUrl(bytes, mimeType, doc);
         return dataUrl ? { dataUrl, size: bytes.byteLength } : null;
     }
@@ -3314,7 +3358,7 @@
             if (maxBytes > 0) {
                 const timeout = Math.min(METADATA_FETCH_TIMEOUT, until - now(win));
                 const response = timeout > 0 ? await fetchWithTimeout(doc, url, { credentials: 'omit' }, timeout,
-                    response => readImageBody(response, maxBytes)) : null;
+                    response => readFileBody(response, maxBytes)) : null;
                 const mimeType = imageMimeType(response?.headers?.get?.('content-type'));
                 if (response?.ok && mimeType && response.body instanceof Uint8Array && response.body.byteLength > 0) {
                     dataUrl = bytesToDataUrl(response.body, mimeType, doc);
@@ -3535,7 +3579,13 @@
         let imagesRead = 0;
 
         for (const { entry, message, descriptors } of rendered) {
-            for (const descriptor of descriptors) {
+            // ZIP keeps bytes directly, avoiding an extra base64 copy and the
+            // inline-image budget. Keep identifiers in a per-export WeakMap.
+            if (options.archive) {
+                preserveDownloadButtons(message, entry.message);
+                options.archive.set(message, { messageId: entry.message.id || entry.nodeId, descriptors });
+            }
+            for (const descriptor of options.archive ? [] : descriptors) {
                 const name = descriptor.name || (descriptor.kind === 'image' ? 'Image attachment' : 'File attachment');
 
                 if (descriptor.kind === 'sandbox') {
@@ -3584,7 +3634,7 @@
             }
 
             // A turn with neither text nor media has nothing to export.
-            if (!normalizeWhitespace(message.content)) continue;
+            if (!normalizeWhitespace(message.content) && !(options.archive && descriptors.length)) continue;
             message.index = messages.length;
             messages.push(message);
             exportedEntries.set(message, entry);
@@ -3753,8 +3803,16 @@
             // copy is added only for images the page did not embed, or the
             // export carried each upload twice.
             let shownOnPage = message.source ? 0 : embeddedPageImageCount(message.content, format);
+            if (options.archive) {
+                preserveDownloadButtons(message, entry.message);
+                const page = options.archive.get(message);
+                const stored = descriptors.filter(item => item.kind !== 'image' || shownOnPage-- <= 0);
+                const extra = (page?.descriptors || []).filter(item =>
+                    !descriptors.some(other => other.fileId === item.fileId || other.name === item.name));
+                options.archive.set(message, { messageId: entry.message.id || entry.nodeId, descriptors: [...stored, ...extra] });
+            }
 
-            for (const descriptor of descriptors) {
+            for (const descriptor of options.archive ? [] : descriptors) {
                 const name = descriptor.name || (descriptor.kind === 'image' ? 'Image attachment' : 'File attachment');
 
                 if (descriptor.kind === 'image') {
@@ -4042,13 +4100,14 @@
         const maxScrollSteps = options.maxScrollSteps ?? DEFAULT_MAX_SCROLL_STEPS;
         const historyWait = options.historyWait ?? HISTORY_WAIT;
         const win = getWindow(doc);
-        const wait = ms => new Promise(resolve => (win?.setTimeout || setTimeout)(resolve, ms));
+        const setTimer = win?.setTimeout?.bind(win) || setTimeout;
+        const wait = ms => new Promise(resolve => setTimer(resolve, ms));
 
         const container = options.scroll === false ? null : findScrollContainer(doc, provider);
 
         const emitProgress = event => emitSafely(options, event);
 
-        const state = { seen: new Set(), messages: [], container, lines: 0, imageBudget: options.imageBudget };
+        const state = { seen: new Set(), messages: [], container, lines: 0, imageBudget: options.imageBudget, archive: options.archive };
         const seenKeys = new Set();
         // Turns that were on screen but had nothing to serialize yet. They are
         // the reason for the return pass below.
@@ -4580,6 +4639,9 @@
             lines.push(`> ${incompleteNotice(conversation)}\n`);
         }
 
+        if (conversation.missingFiles) {
+            lines.push(`> ${conversation.missingFiles} file(s) unavailable. See missing-files.txt in the ZIP.\n`);
+        }
         conversation.messages.forEach(message => {
             const timestamp = message.timestamp ? ` · ${message.timestamp}` : '';
             lines.push(`### **${message.sender}**${timestamp}\n`, message.content, '\n---\n');
@@ -4835,14 +4897,13 @@
 
     // Keep Markdown readable and portable: image bytes belong beside the text,
     // not in a multi-megabyte data URL. Only rewrite image syntax outside code.
-    function bundleMarkdownImages(content, doc) {
-        const images = [];
-        const bySource = new Map();
+    function bundleMarkdownImages(content, doc, assets = {}) {
+        const { images = [], bySource = new Map(), sandbox } = assets;
         const win = doc ? getWindow(doc) : null;
         const decode = win?.atob?.bind(win) || (typeof atob === 'function' ? atob : null);
         if (!decode) return { content, images };
 
-        const tokens = /^([ \t>]*)(`{3,}|~{3,})([^\n]*)(?:\n|$)|(`+)|(!\[)|<(\/?)(small|pre|code)\b[^<>\n]*>/gmi;
+        const tokens = /^([ \t>]*)(`{3,}|~{3,})([^\n]*)(?:\n|$)|(`+)|(!\[)|<(\/?)(small|pre|code)\b[^<>\n]*>|(sandbox:(?:\/\/[\w.-]+)?\/mnt\/data\/)/gmi;
         const html = [];
         const parts = [];
         let fence = null;
@@ -4855,7 +4916,7 @@
         };
         let token;
         while ((token = tokens.exec(content))) {
-            const [, indentation, fenceRun, info, ticks, imageStart, closingTag, tag] = token;
+            const [, indentation, fenceRun, info, ticks, imageStart, closingTag, tag, sandboxStart] = token;
             const offset = token.index;
             if (offset < inlineEnd) continue;
             if (tag) {
@@ -4886,6 +4947,45 @@
                 if (end && (paragraphEnd < 0 || end.index < paragraphEnd)) inlineEnd = end.index + ticks.length;
                 continue;
             }
+            // Generated files use Markdown links (including image links).
+            // Don't download paths merely quoted in examples or code.
+            if (sandboxStart && sandbox) {
+                const angled = content[offset - 1] === '<';
+                const open = offset - (angled ? 1 : 0);
+                if (!content.startsWith('](', open - 2)) {
+                    // A raw generated path may appear in prose with no link label.
+                    if (offset && !/[\s<]/.test(content[offset - 1])) continue;
+                    let end = tokens.lastIndex;
+                    while (end < content.length && !/[\s)\]"'<>`]/.test(content[end])) end++;
+                    while (end > tokens.lastIndex && '.,;:!?*'.includes(content[end - 1])) end--;
+                    if (end === tokens.lastIndex || (angled && content[end] !== '>')) continue;
+                    const href = content.slice(offset, end);
+                    const label = escapeMarkdownLinkText(sandboxDescriptor(href).name);
+                    parts.push(content.slice(written, open), `[${label}](${sandbox(href)})`);
+                    tokens.lastIndex = written = end + (angled ? 1 : 0);
+                    continue;
+                }
+                if (escaped(open - 2)) continue;
+                let depth = 0;
+                let end = tokens.lastIndex;
+                const limit = Math.min(content.length, offset + 4096);
+                while (end < limit && content[end] !== '\n') {
+                    const c = content[end];
+                    if (angled ? c === '>' : c === ')' && depth === 0) break;
+                    if (c === '(') depth++;
+                    if (c === ')') depth--;
+                    end++;
+                }
+                if (content[end] !== (angled ? '>' : ')')) continue;
+                if (!angled) {
+                    const title = /[ \t]+(?:"[^"\n]*"|'[^'\n]*')$/.exec(content.slice(offset, end));
+                    if (title) end = offset + title.index;
+                }
+                const href = content.slice(offset, end);
+                parts.push(content.slice(written, offset), sandbox(href));
+                tokens.lastIndex = written = end;
+                continue;
+            }
             if (!imageStart) continue;
             const destination = markdownImageDestination(content, offset);
             tokens.lastIndex = destination.next;
@@ -4913,6 +5013,223 @@
         }
         parts.push(content.slice(written));
         return { content: parts.join(''), images };
+    }
+
+    // On the cloned turn, replace private URLs with a descriptor before
+    // anything can copy a signature or conversation id into the transcript.
+    // Rebuild requests from ids, never from a link supplied by the chat.
+    function collectPageFiles(root, descriptors) {
+        const seen = new Set();
+        for (const link of queryAll(root, 'a[href]')) {
+            if (link.closest('pre, code, code-block')) continue;
+            const href = link.getAttribute('href');
+            if (!isSameOrigin(root.ownerDocument, href)) continue;
+            const url = new URL(href, root.ownerDocument.location.href);
+            const fileId = url.pathname.match(/^\/backend-api\/files\/download\/([^/]+)$/)?.[1];
+            if (fileId) {
+                link.setAttribute('data-file-id', fileId);
+                link.removeAttribute('href');
+            } else if (/^\/backend-api\/conversation\/[^/]+\/interpreter\/download$/.test(url.pathname)) {
+                const path = url.searchParams.get('sandbox_path');
+                if (path?.startsWith('/mnt/data/')) link.setAttribute('href', 'sandbox:' + escapeMarkdownUrl(path));
+                else link.removeAttribute('href');
+            }
+        }
+        const selector = '[data-file-id], a[download], [data-testid="attachment"], [data-testid*="file-card"], [data-testid="generated-file"]';
+        for (const card of queryAll(root, selector)) {
+            if (!root.contains(card) || card.closest('pre, code, code-block') || /^sandbox:/i.test(cardHref(card))) continue;
+            const inner = card.querySelector('[data-file-id], a[download]');
+            if (inner && !card.hasAttribute('data-file-id')) continue;
+            const fileId = card.getAttribute('data-file-id');
+            const name = card.getAttribute('download') || card.getAttribute('data-filename') || cardLabel(card) || fileId;
+            if (!name) continue;
+            // Keep the page's own image when it can stand in for the API
+            // file, but don't mistake a PDF or spreadsheet icon for the file.
+            if ((card.matches('img, canvas') || card.querySelector('img, canvas')) &&
+                (!/\.[a-z0-9]{1,12}$/i.test(name) || /\.(png|jpe?g|gif|bmp|webp|avif)$/i.test(name))) continue;
+            if (!seen.has(fileId || name)) descriptors.push({ kind: 'file', name, fileId });
+            seen.add(fileId || name);
+            // The local link (or unavailable notice) takes its place.
+            card.remove();
+        }
+    }
+
+    function archiveName(filename) {
+        const requested = String(filename);
+        const start = Math.max(requested.lastIndexOf('/'), requested.lastIndexOf('\\')) + 1;
+        // A component must fit in a typical filesystem's 255 UTF-8 bytes,
+        // including the extension and collision suffix. Never split a surrogate.
+        let name = requested.slice(start, start + 160).toWellFormed()
+            .replace(/[<>:"|?*\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '')
+            .replace(/^[. ]+|[. ]+$/g, '');
+        if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) name = '_' + name;
+        if (new TextEncoder().encode(name).length > 220) {
+            const ext = name.match(/\.[A-Za-z0-9]{1,12}$/)?.[0] || '';
+            name = Array.from(name).slice(0, 50).join('') + ext;
+        }
+        return name || 'Conversation';
+    }
+
+    function localHref(path) {
+        return path.split('/').map(part => escapeMarkdownUrl(encodeURIComponent(part))).join('/');
+    }
+
+    function sandboxDescriptor(href) {
+        let path = href.replace(/^sandbox:(?:\/\/[\w.-]+)?/i, '');
+        try { path = decodeURIComponent(path); } catch { /* A literal percent in a filename. */ }
+        return { kind: 'sandbox', sandboxPath: path, name: path.split('/').pop() || 'Generated file', href };
+    }
+
+    async function downloadArchiveFile(doc, options, descriptor, messageId, maxBytes) {
+        const { conversationId } = options;
+        if (!conversationId || options.chatGptMetadata === false || !/^[a-z0-9_-]+$/i.test(conversationId)) return null;
+        if (descriptor.kind === 'sandbox') {
+            const path = descriptor.sandboxPath;
+            if (!messageId || path.length > 4096 || !path.startsWith('/mnt/data/') ||
+                /[\\\u0000-\u001f]/.test(path) || path.split('/').slice(3).some(part => !part || part === '.' || part === '..')) return null;
+            const query = new URLSearchParams({ message_id: messageId, sandbox_path: path, download_intent: 'true' });
+            return fetchChatFile(doc, `/backend-api/conversation/${conversationId}/interpreter/download?${query}`, options, maxBytes, descriptor);
+        }
+        for (const id of new Set([descriptor.fileId, descriptor.libraryFileId])) {
+            if (!id || !/^[a-z0-9_-]+$/i.test(id)) continue;
+            const query = new URLSearchParams({ conversation_id: conversationId, inline: 'false' });
+            const file = await fetchChatFile(doc, `/backend-api/files/download/${id}?${query}`, options, maxBytes, descriptor);
+            if (file) return file;
+        }
+        return null;
+    }
+
+    // A generated file may only be present in a button handler. A stored
+    // Markdown fallback often keeps the button text but omits its target.
+    function preserveDownloadButtons(message, native) {
+        if (native?.author?.role !== 'assistant') return;
+        const raw = payloadContentText(native.content);
+        if (!raw.includes('sandbox:') || !mayHoldDilSource(raw)) return;
+        const { evidence, downloads } = parseDil(raw);
+        if (!evidence && !dilFallbackMarkdown(native)) return;
+        for (const href of downloads) {
+            const name = archiveName(sandboxDescriptor(href).name);
+            appendMessageEnrichment(message, `[${escapeMarkdownLinkText(name)}](${escapeMarkdownUrl(href)})`, null, href);
+        }
+    }
+
+    // A single extraction feeds every format. Only the visible fields and
+    // local references below go into JSON, never session or provider objects.
+    async function buildArchive(doc, conversation, options) {
+        const images = [];
+        const bySource = new Map();
+        const attachments = [];
+        const pending = new Map();
+        const missing = [];
+        const messages = conversation.messages.map(message => {
+            const { messageId, descriptors = [] } = options.archive.get(message) || {};
+            const refs = [];
+            const add = descriptor => {
+                const key = descriptor.kind === 'sandbox' ? JSON.stringify([messageId, descriptor.sandboxPath])
+                    : descriptor.fileId || descriptor;
+                if (!pending.has(key)) pending.set(key, { descriptor, messageId });
+                const target = pending.get(key);
+                refs.push({ target, descriptor });
+                return `${MARKER_PREFIX}FILE_${refs.length - 1}__`;
+            };
+            const sandbox = message.senderType === 'assistant' ? href => add(sandboxDescriptor(href)) : null;
+            const { content } = bundleMarkdownImages(message.content, doc, { images, bySource, sandbox });
+            // Scan the rendered Markdown instead of the raw sandbox matches,
+            // which can also include code samples and truncated filenames.
+            descriptors.filter(item => item.kind !== 'sandbox').forEach(add);
+            return { message, content, refs };
+        });
+
+        const request = { ...options, metadataDeadline: attachmentDeadline(doc, options, pending.size, options.metadataDeadline) };
+        const progress = (phase, percent, lastPreview) => emitSafely(options, {
+            phase, percent, lastPreview, messages: messages.length
+        });
+        let remaining = (options.maxTotalArchiveBytes ?? 256 * 1024 * 1024) -
+            images.reduce((sum, image) => sum + image.data.length, 0);
+        let number = 0;
+        for (const target of pending.values()) {
+            const { descriptor, messageId } = target;
+            const limit = Math.min(remaining, options.maxArchiveFileBytes ?? 100 * 1024 * 1024);
+            progress('files', 60 + Math.floor(25 * number / pending.size), `File ${++number} of ${pending.size}`);
+            let file;
+            if (limit > 0) {
+                try {
+                    file = await downloadArchiveFile(doc, request, descriptor, messageId, limit);
+                } catch {
+                    // A broken file must not cost the reader the transcript.
+                }
+            }
+            const name = archiveName(file?.fileName || descriptor.name || 'Attachment');
+            target.name = name;
+            const type = file?.contentType || '';
+            const generic = !type || /^application\/octet-stream/i.test(type);
+            const extension = name.split('.').at(-1);
+            const mime = generic ? imageMimeType(descriptor.mimeType) || imageMimeType('image/' + extension) : imageMimeType(type);
+            if (!file || (/^text\/html/i.test(type) && !/\.html?$/i.test(name)) ||
+                (descriptor.kind === 'image' && (!mime || !file.bytes.length))) {
+                missing.push(name);
+                continue;
+            }
+            remaining -= file.bytes.length;
+            if (mime) {
+                const extension = mime.slice(6).replace('jpeg', 'jpg');
+                target.path = `images/image-${String(images.length + 1).padStart(3, '0')}.${extension}`;
+                target.image = true;
+                images.push({ path: target.path, data: file.bytes });
+            } else {
+                // Prefixing by sequence keeps same-name uploads distinct even
+                // on case-insensitive filesystems and after name sanitization.
+                target.path = `files/${String(attachments.length + 1).padStart(3, '0')}-${name}`;
+                attachments.push({ path: target.path, data: file.bytes });
+            }
+        }
+
+        const marker = new RegExp(`${MARKER_PREFIX}FILE_(\\d+)__`, 'g');
+        const transcript = messages.map(({ message, content, refs }) => {
+            const linked = content.replace(marker, (_, i) => {
+                const { target, descriptor } = refs[i];
+                return target.path ? localHref(target.path) : descriptor.href;
+            });
+            const lines = [linked];
+            const files = [];
+            const seen = new Set();
+            for (const { target, descriptor } of refs) {
+                if (seen.has(target)) continue;
+                seen.add(target);
+                files.push({ name: target.name, path: target.path || null });
+                if (descriptor.kind === 'sandbox') continue;
+                const label = escapeMarkdownLinkText(target.name);
+                if (!target.path) lines.push(`[Unavailable file: ${label}]`);
+                else lines.push(`${target.image ? '!' : ''}[${label}](${localHref(target.path)})`);
+            }
+            return {
+                sender: message.sender, senderType: message.senderType,
+                timestamp: message.timestamp, timestampIso: message.timestampIso,
+                content: lines.filter(Boolean).join('\n\n'), attachments: files
+            };
+        });
+
+        const snapshot = {
+            title: conversation.title, date: conversation.date, provider: conversation.provider,
+            complete: conversation.complete !== false && missing.length === 0,
+            missingFiles: missing, messages: transcript
+        };
+        const content = renderMarkdown({ ...conversation, messages: transcript, missingFiles: missing.length });
+        const stem = archiveName(options.filename || filenameFor(conversation, 'markdown')).replace(/\.(?:md|zip|pdf)$/i, '');
+        progress('pdf', 87, 'Rendering the transcript');
+        const pdf = await renderArchivePdf(doc, content, images);
+        progress('zip', 96, 'Adding documents and files');
+        const files = [
+            { path: stem + '.md', data: content },
+            { path: stem + '.pdf', data: pdf },
+            { path: 'conversation.json', data: JSON.stringify(snapshot, null, 2) + '\n' },
+            ...images, ...attachments
+        ];
+        if (missing.length) files.push({
+            path: 'missing-files.txt',
+            data: 'These files were unavailable or exceeded the export limits. Check the original chat.\n\n' + missing.join('\n') + '\n'
+        });
+        return { content, filename: stem + '.zip', files, missingFiles: missing, transcript };
     }
 
     let crcTable;
@@ -5014,7 +5331,7 @@
         }
     }
 
-    function finishExport(doc, conversation, format, options) {
+    function finishExport(doc, conversation, format, options, archive) {
         if (conversation.messages.length === 0) {
             const message = 'No messages found. The page structure may have changed.';
             const win = getWindow(doc);
@@ -5023,32 +5340,22 @@
             return { conversation, content: '' };
         }
 
-        let content = render(conversation, format);
-        let filename = options.filename || filenameFor(conversation, format);
-        let downloadContent = content;
-        let mimeType = mimeFor(format);
-        let files = [];
+        let content = archive?.content ?? render(conversation, format);
+        let filename = archive?.filename || options.filename || filenameFor(conversation, format);
+        let files = archive?.files || [];
         if (format === 'markdown' && options.bundleImages !== false) {
             const bundle = bundleMarkdownImages(content, doc);
             if (bundle.images.length) {
                 content = bundle.content;
-                // Custom names must not introduce paths into the archive.
-                const requestedName = String(filename);
-                const nameStart = Math.max(requestedName.lastIndexOf('/'), requestedName.lastIndexOf('\\')) + 1;
-                let basename = requestedName.slice(nameStart, nameStart + 160).replace(/[<>:"|?*\u0000-\u001f\u007f]/g, '');
-                let nameEnd = basename.length;
-                while (nameEnd > 0 && (basename[nameEnd - 1] === '.' || basename[nameEnd - 1] === ' ')) nameEnd--;
-                basename = basename.slice(0, nameEnd) || 'Conversation.md';
-                const markdownName = basename.replace(/\.(?:md|zip)$/i, '') + '.md';
-                filename = markdownName.replace(/\.md$/i, '.zip');
-                files = [{ path: markdownName, data: content }, ...bundle.images];
-                downloadContent = createZip(files, doc);
-                mimeType = 'application/zip';
+                const stem = archiveName(filename).replace(/\.(?:md|zip)$/i, '');
+                filename = stem + '.zip';
+                files = [{ path: stem + '.md', data: content }, ...bundle.images];
             }
         }
 
         if (options.download !== false) {
-            downloadFile(doc, downloadContent, filename, mimeType);
+            downloadFile(doc, files.length ? createZip(files, doc) : content,
+                filename, files.length ? 'application/zip' : mimeFor(format));
             console.log(`[Chat Exporter] Exported ${conversation.messages.length} messages to ${filename}`);
         }
 
@@ -5067,10 +5374,16 @@
             if (typeof win?.alert === 'function') win.alert(message);
         }
 
+        if (archive) {
+            const messages = conversation.messages.map((message, i) => ({ ...message, ...archive.transcript[i] }));
+            return { conversation: { ...conversation, messages }, content, filename, files, missingFiles: archive.missingFiles };
+        }
         return { conversation, content, filename, files };
     }
 
     function exportConversation(options = {}) {
+        // ZIP always needs the async pass for downloads and PDF rendering.
+        if (options.format === 'zip') return exportConversationFull(options);
         const doc = resolveDocument(options.document);
         const format = options.format || 'markdown';
         const conversation = extractConversation({
@@ -5085,13 +5398,30 @@
     async function exportConversationFull(options = {}) {
         const doc = resolveDocument(options.document);
         const format = options.format || 'markdown';
-        const conversation = await extractConversationFull({
-            ...options,
-            document: doc,
-            format
-        });
+        if (format !== 'zip') {
+            const conversation = await extractConversationFull({ ...options, document: doc, format });
+            return finishExport(doc, conversation, format, options);
+        }
 
-        return finishExport(doc, conversation, format, options);
+        let done;
+        const archiveOptions = {
+            ...options, document: doc, format: 'markdown', archive: new WeakMap(),
+            conversationId: chatGptConversationId(doc),
+            chatGptAuth: options.chatGptAuth || createChatGptAuth(options)
+        };
+        const conversation = await extractConversationFull({
+            ...archiveOptions,
+            onProgress(event) {
+                if (event.phase === 'done') done = event;
+                else emitSafely(options, { ...event, percent: Math.round((event.percent || 0) * 0.6) });
+            }
+        });
+        const archive = conversation.messages.length ? await buildArchive(doc, conversation, archiveOptions) : null;
+        const result = finishExport(doc, conversation, format, options, archive);
+        const missingFiles = archive?.missingFiles.length || 0;
+        emitSafely(options, { ...done, phase: 'done', percent: 100, missingFiles,
+            complete: Boolean(archive && conversation.complete && !missingFiles) });
+        return result;
     }
 
     return {
