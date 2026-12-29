@@ -50,3 +50,25 @@ test('release packaging removes stale files and checksums every distributed file
     assert.deepEqual(fs.readFileSync(destination + '.zip'), zip);
     assert.equal(fs.readFileSync(path.join(destination, 'SHA256SUMS'), 'utf8'), sums);
 });
+
+test('the lockfile, installer, site and release documentation agree on the version', () => {
+    const { JSDOM } = require('jsdom');
+    const root = path.resolve(__dirname, '..');
+    const read = file => fs.readFileSync(path.join(root, file), 'utf8');
+    const lock = JSON.parse(read('package-lock.json'));
+    assert.equal(lock.version, version);
+    assert.equal(lock.packages[''].version, version);
+    const notes = `docs/releases/v${version}.md`;
+    assert.ok(read('CHANGELOG.md').includes(`](${notes})`));
+    assert.ok(read(notes).startsWith(`# v${version} `));
+    const readme = read('README.md');
+    assert.ok(readme.includes(`/releases/download/v${version}/chatgpt-chat-exporter-v${version}.zip`));
+    assert.ok(readme.includes(`](${notes})`));
+    const site = new JSDOM(read('public/chatgpt-exporter.html')).window.document;
+    const metadata = [...site.querySelectorAll('script[type="application/ld+json"]')]
+        .map(script => JSON.parse(script.textContent));
+    assert.equal(metadata.find(item => item.softwareVersion)?.softwareVersion, version);
+    assert.ok(site.body.textContent.includes(`Version ${version} `));
+    assert.ok(read('public/docs/chatgpt-exporter.html').includes(`Version ${version} `));
+    assert.ok(read('public/bookmarklets/index.html').includes(`Version ${version}</p>`));
+});
