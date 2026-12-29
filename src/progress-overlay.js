@@ -203,11 +203,11 @@
 
                 // Say plainly when the file is short: a green bar over an
                 // incomplete export is worse than no bar at all.
-                if (event.complete === false || event.missingFiles > 0) {
+                if (event.complete === false || event.chatComplete === false || event.missingFiles > 0) {
                     parts.status.textContent = event.unreachedMessages
                         ? `Incomplete — ${formatCount(event.unreachedMessages)} message(s) never loaded`
                         : event.unresolvedReports ? `Incomplete — ${formatCount(event.unresolvedReports)} research report(s) unavailable`
-                        : event.missingFiles ? 'ZIP created with missing files'
+                        : event.missingFiles && event.chatComplete !== false ? 'ZIP created with missing files'
                         : 'Finished, but this export may be incomplete';
                     if (event.missingFiles > 0) {
                         const count = formatCount(event.missingFiles);

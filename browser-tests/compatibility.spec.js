@@ -39,9 +39,9 @@ async function mount(page, { provider = 'chatgpt', script = 'src/extraction-engi
             if (url.searchParams.get('message_id') !== 'm1' || url.searchParams.get('sandbox_path') !== '/mnt/data/report.txt') {
                 return route.fulfill({ status: 404 });
             }
-            return route.fulfill({ json: { download_url: 'https://chatgpt.com/signed?token=signature-value' } });
+            return route.fulfill({ json: { download_url: 'https://chatgpt.com/backend-api/estuary/content?id=file-1&sig=signature-value' } });
         }
-        if (files && url.pathname === '/signed') return route.fulfill({ contentType: 'text/plain', body: 'Report contents' });
+        if (files && url.pathname === '/backend-api/estuary/content') return route.fulfill({ contentType: 'text/plain', body: 'Report contents' });
         if (url.pathname.startsWith('/backend-api/conversation/') && payload) return route.fulfill({ json: payload });
         if (route.request().isNavigationRequest() && url.pathname !== '/export.html') {
             return route.fulfill({ contentType: 'text/html', body, headers: strict ? {
@@ -144,6 +144,36 @@ for (const [id, script] of runners) {
 }
 
 for (const script of ['chatgpt-markdown-exporter.user.js', 'chatgpt-pdf-exporter.user.js']) {
+    test(`${script}: temporary chat header offers an export-only menu and yields to native Share`, async ({ page }) => {
+        const errors = await mount(page, {
+            script, strict: true,
+            extra: `<header><div data-app-shell-main-titlebar><div data-app-shell-header-obstacle>
+                <div class="pointer-events-auto"><span><button disabled>Save chat</button></span></div>
+            </div></div></header>`
+        });
+        const header = page.locator('header .pointer-events-auto');
+        const launcher = header.getByRole('button', { name: 'Export', exact: true });
+        await launcher.click();
+        const menu = page.getByRole('menu', { name: 'Conversation export options' });
+        await expect(menu.getByRole('menuitem')).toHaveText(['Export all (.zip)', 'Export to Markdown', 'Export to PDF']);
+        const downloading = page.waitForEvent('download');
+        await menu.getByText('Export all (.zip)', { exact: true }).click();
+        const files = readZip(await fs.readFile(await (await downloading).path()));
+        expect(JSON.parse(files.get('conversation.json').toString()).messages).toHaveLength(3);
+        await launcher.click();
+        await header.evaluate(group => {
+            const share = document.createElement('button');
+            share.setAttribute('data-testid', 'share-chat-button');
+            share.textContent = 'Compartir';
+            group.append(share);
+        });
+        await expect(launcher).toHaveCount(0);
+        await expect(menu).toHaveCount(0);
+        await header.getByText('Compartir').click();
+        await expect(menu.getByText('Share…', { exact: true })).toBeVisible();
+        expect(errors).toEqual([]);
+    });
+
     for (const label of ['Export all (.zip)', 'Export to Markdown', 'Export to PDF']) {
         test(`${script}: ${label} without Share under strict CSP and Trusted Types`, async ({ page, browserName }) => {
             const errors = await mount(page, { script, strict: true });
@@ -155,7 +185,7 @@ for (const script of ['chatgpt-markdown-exporter.user.js', 'chatgpt-pdf-exporter
             }
             await expect(page.locator('#chat-exporter-launcher svg')).toBeVisible();
             await page.locator('#chat-exporter-launcher').click();
-            await expect(page.locator('#chat-exporter-share-menu svg')).toHaveCount(4);
+            await expect(page.locator('#chat-exporter-share-menu svg')).toHaveCount(3);
             const downloading = page.waitForEvent('download');
             await page.getByRole('menuitem', { name: label, exact: true }).click();
             const download = await downloading;

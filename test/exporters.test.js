@@ -559,10 +559,10 @@ test('userscript mounts a floating launcher when the account exposes no share co
     const menu = window.document.querySelector('#chat-exporter-share-menu');
     assert.ok(menu, 'the launcher opens the export menu');
     const items = Array.from(menu.querySelectorAll('[role="menuitem"]'));
-    assert.deepEqual(items.map(item => item.textContent), ['Copy link', 'Export all (.zip)', 'Export to Markdown', 'Export to PDF'],
-        'Share… is omitted when there is no native share dialog to hand off to');
+    assert.deepEqual(items.map(item => item.textContent), ['Export all (.zip)', 'Export to Markdown', 'Export to PDF'],
+        'an export-only menu does not suggest sharing a private or temporary chat');
 
-    items[1].click();
+    items[0].click();
     assert.deepEqual(calls, ['zip']);
     assert.equal(window.document.querySelector('#chat-exporter-share-menu'), null);
 });
@@ -595,7 +595,68 @@ test('userscript keeps the launcher hidden while ChatGPT shows its own share con
     window.document.body.appendChild(restored);
     await new Promise(resolve => window.setTimeout(resolve, 0));
 
-    assert.equal(launcher.style.display, 'none', 'the launcher steps aside when the native control returns');
+    assert.equal(launcher.isConnected, false, 'the launcher steps aside when the native control returns');
+});
+
+test('the Export action follows the conversation header and dismisses stale menus', async t => {
+    const { window, calls } = installUserscriptUi({ markup: NO_SHARE_UI_FIXTURE });
+    t.after(() => window.close());
+    const doc = window.document;
+    const sync = () => new Promise(resolve => window.setTimeout(resolve, 0));
+    const launcher = () => doc.querySelector('#chat-exporter-launcher');
+    const menu = () => doc.querySelector('#chat-exporter-share-menu');
+    assert.equal(launcher().parentElement, doc.body);
+    const header = doc.querySelector('header');
+    header.insertAdjacentHTML('beforeend', '<div id="conversation-header-actions"></div>');
+    await sync();
+    assert.equal(launcher().parentElement.id, 'conversation-header-actions');
+    launcher().click();
+    assert.equal(launcher().getAttribute('aria-expanded'), 'true');
+    doc.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' }));
+    assert.equal(launcher().getAttribute('aria-expanded'), 'false');
+    launcher().click();
+    header.innerHTML = '<div data-testid="thread-header-right-actions"><button>More</button></div>';
+    await sync();
+    assert.equal(menu(), null, 'stale menu vanished with its header');
+    assert.equal(doc.querySelectorAll('#chat-exporter-launcher').length, 1);
+    assert.equal(launcher().nextElementSibling.textContent, 'More');
+    launcher().click();
+    menu().querySelector('[data-chat-exporter-item="zip"]').click();
+    assert.deepEqual(calls, ['zip']);
+    launcher().click();
+    header.insertAdjacentHTML('beforeend', '<button aria-label="Share"></button>');
+    await sync();
+    assert.equal(launcher(), null);
+    assert.equal(menu(), null);
+    header.querySelector('[aria-label="Share"]').click();
+    assert.equal(menu().querySelector('button').textContent, 'Share…');
+    header.querySelector('[aria-label="Share"]').remove();
+    doc.querySelectorAll('[data-message-author-role]').forEach(node => node.remove());
+    await sync();
+    assert.equal(launcher(), null);
+    assert.equal(menu(), null);
+});
+
+test('a temporary chat puts Export in its visible toolbar and leaves the sidebar alone', t => {
+    const markup = `<nav><button aria-label="Share">Share</button></nav>
+        <header><div hidden data-testid="thread-header-right-actions"></div>
+          <div data-app-shell-main-titlebar><div data-app-shell-header-obstacle>
+            <div class="pointer-events-auto"><div class="gap-toolbar-action">
+              <button style="visibility:hidden" aria-label="Share"></button>
+              <button data-testid="share-chat-button" disabled>Share</button>
+              <button aria-haspopup="menu">More</button>
+            </div></div>
+          </div></div>
+        </header>
+        <div data-message-author-role="user">Prompt</div>`;
+    const { window } = installUserscriptUi({ markup });
+    t.after(() => window.close());
+    const doc = window.document;
+    const button = doc.querySelector('.gap-toolbar-action > #chat-exporter-launcher');
+    assert.equal(button.textContent, 'Export');
+    assert.equal(button.hasAttribute('data-testid'), false);
+    doc.querySelector('nav button').click();
+    assert.equal(doc.querySelector('#chat-exporter-share-menu'), null);
 });
 
 test('userscript builds menu icons without innerHTML so strict CSP pages keep working', () => {
@@ -605,7 +666,7 @@ test('userscript builds menu icons without innerHTML so strict CSP pages keep wo
     assert.ok(launcher.querySelector('svg'), 'the launcher renders an SVG icon');
     launcher.click();
     const icons = window.document.querySelectorAll('#chat-exporter-share-menu [role="menuitem"] svg');
-    assert.equal(icons.length, 4);
+    assert.equal(icons.length, 3);
     assert.ok(Array.from(icons).every(icon => icon.namespaceURI === 'http://www.w3.org/2000/svg'));
 });
 

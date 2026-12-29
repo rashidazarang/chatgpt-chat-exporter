@@ -119,6 +119,39 @@ endbfchar endcmap CMapName currentdict /CMap defineresource pop end end`);
 
     const punctuation = '€\0‚ƒ„…†‡ˆ‰Š‹Œ\0Ž\0\0‘’“”•–—˜™š›œ\0žŸ';
     const rightToLeft = /[\u0590-\u08ff]/;
+    const segmenter = typeof Intl.Segmenter === 'function' && new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+    function* graphemes(text) {
+        if (!/[^\x00-\xff]/.test(text)) {
+            yield* text;
+        } else if (segmenter) {
+            for (const { segment } of segmenter.segment(text)) yield segment;
+        } else {
+            // Older engines: keep combining marks, flags and joined emoji together.
+            const clusters = /\p{Regional_Indicator}{2}|.[\p{Mark}\p{Emoji_Modifier}]*(?:\u200d.[\p{Mark}\p{Emoji_Modifier}]*)*/gsu;
+            for (const match of text.matchAll(clusters)) yield match[0];
+        }
+    }
+
+    const needsGlyph = c => c.length > 1 || (c.charCodeAt(0) > 255 && !punctuation.includes(c));
+
+    // The PDF's Unicode runs are bounded in code points, but must break only
+    // between complete graphemes, just like the lines they belong to.
+    function* textRuns(text) {
+        let run = '', points = 0;
+        for (const c of graphemes(text)) {
+            const count = needsGlyph(c) ? Array.from(c).length : 0;
+            if (run && (Boolean(count) !== Boolean(points) || points + count > 48)) {
+                yield run;
+                run = '';
+                points = 0;
+            }
+            const index = !count && c.charCodeAt(0) > 255 ? punctuation.indexOf(c) : -1;
+            run += index < 0 ? c : String.fromCharCode(128 + index);
+            points += count;
+        }
+        if (run) yield run;
+    }
+
     function textCommands(text, font, size) {
         const unicode = run => {
             const g = glyph(run);
@@ -127,13 +160,8 @@ endbfchar endcmap CMapName currentdict /CMap defineresource pop end end`);
         // Keep bidirectional runs together so the browser can shape them.
         if (ctx && rightToLeft.test(text) && text.length <= 120) return unicode(text);
         let result = '';
-        const encoded = text.replace(/[^\x20-\x7e\xa0-\xff]/gu, c => {
-            const index = punctuation.indexOf(c);
-            return index < 0 ? c : String.fromCharCode(128 + index);
-        });
-        for (const match of encoded.matchAll(/[\x20-\xff]+|[^\x20-\xff]{1,48}/gu)) {
-            const run = match[0];
-            if (run.charCodeAt(0) > 255) {
+        for (const run of textRuns(text)) {
+            if (/[^\x00-\xff]/.test(run)) {
                 result += unicode(run);
             } else {
                 // Escape delimiters and write non-ASCII bytes as octal, never
@@ -150,7 +178,7 @@ endbfchar endcmap CMapName currentdict /CMap defineresource pop end end`);
     // single pass. Keep a little slack for font substitutions in PDF readers.
     const widths = new Map();
     function advance(c, font) {
-        const unicode = c.charCodeAt(0) > 255 && !punctuation.includes(c);
+        const unicode = needsGlyph(c);
         if (unicode && (!ctx || c.charCodeAt(0) > 0x2000)) return 1.1;
         if (font === 2 && !unicode) return 0.6;
         const key = font + c;
@@ -168,7 +196,7 @@ endbfchar endcmap CMapName currentdict /CMap defineresource pop end end`);
     function* wrap(text, font, size) {
         const limit = 494 / size;
         let line = '', width = 0, space = 0, before = 0;
-        for (const c of text) {
+        for (const c of graphemes(text)) {
             const step = advance(c, font);
             if (width + step > limit && line) {
                 if (space && space < line.length) {
@@ -245,7 +273,8 @@ endbfchar endcmap CMapName currentdict /CMap defineresource pop end end`);
             if (recap) {
                 recap = !line.endsWith('</small>');
                 line = line.replace(/<\/?(?:small|strong)>|<br>/g, '')
-                    .replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
+                    .replaceAll('&lt;', '<').replaceAll('&gt;', '>')
+                    .replaceAll('&quot;', '"').replaceAll('&#39;', "'").replaceAll('&amp;', '&');
             }
         }
         line = line.replaceAll('\t', '    ').replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').normalize('NFC');

@@ -18,7 +18,11 @@ Choose **Export all (.zip)** in either ChatGPT userscript or run [exporter-zip.j
 
 Extract the entire ZIP before opening its contents. The PDF uses a transcript layout. Code and equations may retain Markdown notation. If canvas is disabled, some non-Western glyphs or previews may be unavailable in the PDF. The Markdown and JSON preserve the text.
 
-A single extraction feeds the three transcripts. ChatGPT file IDs and generated download links use the open session. Downloads are limited by default to 100 MiB per file and 256 MiB in total for retrieved attachments. The page fallback can only save media exposed by the page and uses the existing embedded-image limits. The exporter does not crawl outside links, recover deleted files or include hidden system records. If a file is missing, check whether it still opens in ChatGPT.
+A single extraction feeds the three transcripts. ChatGPT file IDs and generated download links use the open session. Downloads are limited by default to 256 MiB per file and 512 MiB in total for retrieved attachments. The page fallback can only save media exposed by the page and uses the existing embedded-image limits. The exporter does not crawl outside links, recover deleted files or include hidden system records. If a file is missing, check whether it still opens in ChatGPT.
+
+Each generated link is checked in the message that created it. If a later message repeats the same path, lists other files but no new version, and ChatGPT returns 404, the link points to the last saved copy. The transcript labels it and its JSON attachment has `previousCopy: true`. Files with matching names from different messages are kept separately.
+
+The exporter preserves code blocks and captures supported rendered widgets when it can match them to the right message. Widget charts and controls are exported as static data. Set `debugWidgets: true` in the engine options to see counts. Embedded SVGs retain accessible text where available.
 
 To adjust the download limits with the engine loaded, use the async API. For example, this allows up to 150 MiB per file and 300 MiB total. Larger archives require more browser memory.
 

@@ -105,8 +105,9 @@ test('same filenames, JSON bytes, library fallback, expired, unsafe and oversize
     const { options, calls, downloads, events } = fixture(t, [
         say('user', '', attachments), say('assistant', 'Also [unsafe](sandbox:/mnt/data/%2e%2e/private.txt) and [other](https://example.org/doc)')
     ], url => {
-        if (url.hostname === 'cdn.example') return new Response('{ "a": 1 }', { headers: { 'content-type': 'application/json' } });
-        if (url.pathname.endsWith('/library-a')) return Response.json({ download_url: 'https://cdn.example/a' });
+        if (url.hostname === 'files.oaiusercontent.com') return new Response('{ "a": 1 }', { headers: { 'content-type': 'application/json' } });
+        if (url.pathname.endsWith('/library-a')) return Response.json({ status: 'success', file_name: 'my.json',
+            file_size_bytes: null, mime_type: 'application/json', download_url: 'https://files.oaiusercontent.com/a?sig=signed' });
         if (url.pathname.endsWith('/file-b')) return new Response('{}', { headers: { 'content-type': 'application/json', 'content-disposition': 'attachment' } });
         if (url.pathname.endsWith('/file-c')) return Response.json({ status: 'error', download_url: 'https://example.org/error' });
         if (url.pathname.endsWith('/file-d')) return new Response(new Uint8Array(17));
@@ -202,4 +203,77 @@ test('a backslash before a pipe cannot split an archived Markdown table cell', a
     const { options } = fixture(t, [], null, html, 'https://chatgpt.com/?temporary-chat=true');
     const result = await engine.exportConversationFull({ ...options, download: false });
     assert.ok(result.content.includes('| C:\\tmp\\a | first&#92;\\|second&#92;&#92;\\|third \\| last |'));
+});
+
+test('file references keep download names, same-name revisions and an explicitly labeled repeat link', async t => {
+    const reply = (names, listed = names) => {
+        const message = say('assistant', names.map(name => `[${name}](sandbox:/mnt/data/${name})`).join(' '));
+        message.metadata.content_references = listed.map(name => ({
+            type: 'file', name, matched_text: name, id: 'file-' + name.split('.')[0], library_file_id: 'library-shared'
+        }));
+        return message;
+    };
+    const { options, downloads } = fixture(t, [
+        say('user', 'First'), reply(['art.zip']), say('user', 'Revise'), reply(['art.zip']),
+        say('user', 'Repeat'), reply(['art.zip', 'notes.md'], ['notes.md']),
+        say('user', 'New version'), reply(['art.zip'])
+    ], url => {
+        if (url.pathname.endsWith('/interpreter/download')) {
+            const turn = url.searchParams.get('message_id');
+            if (turn === 'turn-1') return new Response('earlier bytes');
+            if (turn === 'turn-3') return new Response('revised bytes');
+        }
+        if (url.pathname.endsWith('/file-notes')) return new Response('# Readme');
+        return Response.json({ status: 'error' }, { status: 404 });
+    });
+    const result = await engine.exportConversationFull(options);
+    const zip = readZip(Buffer.from(await downloads[0].arrayBuffer()));
+    const { messages } = JSON.parse(zip.get('conversation.json'));
+    assert.equal(zip.get('files/001-art.zip').toString(), 'earlier bytes');
+    assert.equal(zip.get('files/002-art.zip').toString(), 'revised bytes');
+    assert.equal(zip.get('files/003-notes.md').toString(), '# Readme');
+    assert.match(messages[5].content, /\[art\.zip\]\(files\/002-art\.zip\)/);
+    assert.equal(messages[5].attachments[0].previousCopy, true);
+    assert.match(messages[5].content, /last copy from this chat/);
+    assert.equal(messages[7].attachments[0].path, null);
+    assert.deepEqual(result.missingFiles, ['art.zip']);
+    assert.doesNotMatch(result.content, /file-notes|library-shared/);
+});
+
+test('an explicit total budget still bounds the archive and reports the omitted download', async t => {
+    const { options } = fixture(t, [say('user', 'Save both', [
+        { name: 'one.txt', id: 'file-one' }, { name: 'two.txt', id: 'file-two' }
+    ])], () => new Response('12345'));
+    const result = await engine.exportConversationFull({ ...options, maxTotalArchiveBytes: 8, download: false });
+    assert.deepEqual(result.missingFiles, ['two.txt']);
+    assert.deepEqual(result.files.filter(f => f.path.startsWith('files/')).map(f => f.path), ['files/001-one.txt']);
+});
+
+test('direct JSON remains bytes even when it contains status, error codes or download URLs', async t => {
+    const payloads = ['{"status":"error"}\n', '{ "error_code": "offline" }', '{"download_url":"https://chatgpt.com/api/auth/session"}',
+        '{"downloadUrl":"https://cdn.example/content"}', '{"status":"success","download_url":"https://chatgpt.com/elsewhere","file_name":"a.json","file_size_bytes":20,"mime_type":"application/json"}'];
+    const { options, calls } = fixture(t, [say('user', 'Data', payloads.map((_, i) => ({ id: 'file-' + i, name: i + '.json' })))],
+        url => new Response(payloads[Number(url.pathname.split('-').at(-1))], { headers: { 'content-type': 'application/json' } }));
+    const result = await engine.exportConversationFull({ ...options, download: false });
+    assert.deepEqual(result.files.filter(f => f.path.startsWith('files/')).map(f => Buffer.from(f.data).toString()), payloads);
+    assert.equal(calls.length, payloads.length + 2);
+});
+
+test('only the signed content route can receive the authenticated second request', async t => {
+    const { options, calls } = fixture(t, [say('user', 'Data', [{ id: 'file-json', name: 'data.json' },
+        { id: 'file-other', name: 'info.csv' }])], url => {
+        if (url.pathname.endsWith('/file-other')) return Response.json({ download_url: 'https://chatgpt.com/anything' });
+        if (url.pathname.endsWith('/file-json')) return Response.json({ status: 'success', file_name: 'data.json',
+            file_size_bytes: null, mime_type: 'application/json', download_url: 'https://chatgpt.com/backend-api/estuary/content?id=file-json&sig=signed' });
+        if (url.pathname === '/backend-api/estuary/content') return Response.json({ download_url: 'https://chatgpt.com/ignored' });
+    });
+    const result = await engine.exportConversationFull({ ...options, download: false });
+    const second = calls.filter(c => c.url.pathname.endsWith('/content'));
+    assert.equal(second.length, 1);
+    assert.equal(second[0].init.headers.Authorization, 'Bearer synthetic-session');
+    assert.equal(second[0].init.redirect, 'error');
+    assert.equal(calls.length, 5);
+    assert.deepEqual(result.missingFiles, ['info.csv']);
+    assert.equal(Buffer.from(result.files.find(f => f.path === 'files/001-data.json').data).toString(),
+        '{"download_url":"https://chatgpt.com/ignored"}');
 });

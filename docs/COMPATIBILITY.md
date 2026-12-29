@@ -1,6 +1,6 @@
 # Browser compatibility
 
-The browser matrix runs with pinned Playwright 1.65.1 on Linux CI. It uses synthetic conversations and intercepts every network request, so it needs no provider credentials and publishes no private chat data. Each engine runs 34 checks, 102 in all. Current results are attached to the release PR; the matrix must pass before release.
+The browser matrix runs with pinned Playwright 1.66.0 on Linux CI. It uses synthetic conversations and intercepts every network request, so it needs no provider credentials and publishes no private chat data. Each engine runs 36 checks, 108 in all. Current results are attached to the release PR; the matrix must pass before release.
 
 | Distribution or behavior | Chromium | Firefox | WebKit |
 | --- | --- | --- | --- |
@@ -65,3 +65,7 @@ and 48 uploads, with the local build injected into a second tab.
 - Not covered: a signed-in ChatGPT account (its stored conversations, #41's long chat, temporary-chat image uploads for #40, Deep Research, generated images) and native Safari. The automation browser was not signed in to ChatGPT, and no account was signed in for this check.
 
 The September 19 live-browser attempt was interrupted by an unavailable Chrome automation connection; native Safari inspection also timed out.
+
+## Signed-in Chrome check, 2026-12-29
+
+In a temporary tab, the built Markdown userscript added **Export all (.zip)** to ChatGPT’s native conversation menu. The resulting archive passed ZIP integrity checks. The Markdown and JSON contained the same turns. The PDF opened with embedded images, and the attached PDFs, video and nested ZIPs were readable. An independently downloaded original matched the archived ZIP byte for byte. This exercised the script in Chrome, without installing or testing updates through a userscript manager.

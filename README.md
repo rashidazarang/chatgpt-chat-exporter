@@ -26,7 +26,7 @@ The archive is built in your browser using your current ChatGPT session. You can
 - 📄 Exports to **Markdown**, **HTML**, or **printable PDF**
 - 🆕 **Google Gemini** conversation export support
 - 🔒 **Private by default**: exports show the provider label without embedding your exact conversation URL
-- 🧩 Integrates with ChatGPT's native conversation and Share menus — and falls back to a floating **Export** button when your account has no Share control (e.g. enterprise policies)
+- 🧩 Adds export options to ChatGPT’s conversation and Share menus. Accounts without Share get a separate **Export** button.
 - 🚀 Works directly from the browser console — or install as a userscript
 - 🛡️ One shared, tested extraction engine powers every exporter, with multiple selector fallbacks to survive UI changes
 
@@ -56,7 +56,7 @@ The archive is built in your browser using your current ChatGPT session. You can
 3. Open the conversation you want to keep.
    - Open the **•••** menu and choose **Export all (.zip)**. The standalone Markdown and PDF options are still available.
    - You can also choose **Export all (.zip)** from the header **Share** menu.
-   - If your account has no Share control at all (sharing disabled by an enterprise policy, for example), a floating **Export** button appears in the bottom-right corner with the same options.
+   - If sharing is unavailable, look for **Export** in the header. On layouts without a usable header it appears in the bottom-right corner.
 
 ### Method 2: Browser Console
 
@@ -68,6 +68,7 @@ The archive is built in your browser using your current ChatGPT session. You can
    - **HTML (.html):** [exporter-html.js](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/exporter-html.js)
    - **PDF (print-ready HTML):** [exporter-pdf.js](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/exporter-pdf.js)
    - To omit ChatGPT's per-answer reasoning/progress blocks, change `const INCLUDE_REASONING = true` to `false` before pasting.
+   - To inspect widget counts, set `DEBUG_WIDGETS` to `true`. The widget diagnostics contain counts only.
 4. The file downloads automatically, named after your conversation title
 
 With a userscript installed, you can also run `ChatExporter.zip()`. The ZIP covers the active conversation branch. It uses the stored record when available and falls back to reading the page. Keep the tab in the foreground. See the [format guide](docs/EXPORTER_GUIDE.md) for file limits and troubleshooting.

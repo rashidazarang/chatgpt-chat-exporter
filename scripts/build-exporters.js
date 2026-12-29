@@ -26,6 +26,8 @@ function runner(provider, format) {
 
     // Set to false to omit ChatGPT's per-answer reasoning/progress updates.
     const INCLUDE_REASONING = true;
+    // Turn on to log widget counts without logging the chat or its links.
+    const DEBUG_WIDGETS = false;
 
 ${indent(engineSource, 4)}
 
@@ -39,6 +41,7 @@ ${indent(progressOverlaySource, 4)}
         provider: '${provider}',
         format: '${format}',
         includeReasoning: INCLUDE_REASONING,
+        debugWidgets: DEBUG_WIDGETS,
         onProgress: progress.onProgress
     }).catch(error => {
         progress.destroy();

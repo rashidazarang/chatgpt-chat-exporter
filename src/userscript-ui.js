@@ -61,7 +61,8 @@
     }
 
     function isVisible(element) {
-        return Boolean(element && element.getClientRects().length);
+        return Boolean(element?.getClientRects().length && !element.closest('[hidden], [aria-hidden="true"], [inert]') &&
+            element.ownerDocument.defaultView.getComputedStyle(element).visibility !== 'hidden');
     }
 
     // DOMParser is also a Trusted Types sink. Build our fixed SVG geometry
@@ -80,8 +81,15 @@
         return svg;
     }
 
+    // The SPA can replace the header while our menu is open. Track its anchor
+    // so the menu never survives the button it belongs to.
+    const menuAnchors = new WeakMap();
     function closeShareMenu(doc) {
-        doc.getElementById(MENU_ID)?.remove();
+        const menu = doc.getElementById(MENU_ID);
+        if (!menu) return;
+        const anchor = menuAnchors.get(menu);
+        if (anchor?.id === LAUNCHER_ID) anchor.setAttribute('aria-expanded', 'false');
+        menu.remove();
     }
 
     // Both the native menu and the launcher offer the full download first.
@@ -129,6 +137,8 @@
 
         const menu = doc.createElement('div');
         menu.id = MENU_ID;
+        menuAnchors.set(menu, anchor);
+        if (anchor.id === LAUNCHER_ID) anchor.setAttribute('aria-expanded', 'true');
         menu.setAttribute('role', 'menu');
         menu.setAttribute('aria-label', 'Conversation export options');
         menu.style.cssText = [
@@ -148,28 +158,28 @@
                 closeShareMenu(doc);
                 actions.openNativeShare();
             }));
-        }
-
-        menu.append(
-            createMenuItem(doc, 'Copy link', ICONS.link, async item => {
+            menu.appendChild(createMenuItem(doc, 'Copy link', ICONS.link, async item => {
                 try {
                     await actions.copyLink();
                     item.querySelector('span').textContent = 'Copied!';
-                    doc.defaultView.setTimeout(() => closeShareMenu(doc), 650);
+                    doc.defaultView.setTimeout(() => {
+                        if (menu.isConnected) closeShareMenu(doc);
+                    }, 650);
                 } catch (error) {
                     console.error('[Chat Exporter] Could not copy the conversation link.', error);
                     item.querySelector('span').textContent = 'Copy failed';
                 }
-            }),
-            ...exportOptions(actions).map(([format, label, action]) => {
-                const item = createMenuItem(doc, label, ICONS[format], () => {
-                    closeShareMenu(doc);
-                    action();
-                });
-                item.setAttribute(EXPORT_ITEM_ATTRIBUTE, format);
-                return item;
-            })
-        );
+            }));
+        }
+
+        for (const [format, label, action] of exportOptions(actions)) {
+            const item = createMenuItem(doc, label, ICONS[format], () => {
+                closeShareMenu(doc);
+                action();
+            });
+            item.setAttribute(EXPORT_ITEM_ATTRIBUTE, format);
+            menu.appendChild(item);
+        }
 
         doc.body.appendChild(menu);
         const anchorRect = anchor.getBoundingClientRect();
@@ -317,11 +327,12 @@
     function isHeaderShareButton(element) {
         const button = element?.closest?.('button, [role="button"]');
         if (!button) return null;
-        if (button.closest('[role="menu"], [data-radix-menu-content]')) return null;
+        if (button.matches(':disabled, [aria-disabled="true"]')) return null;
+        if (button.closest('[role="menu"], [data-radix-menu-content], nav, aside, [role="navigation"]')) return null;
         if (button.closest(`#${MENU_ID}, #${LAUNCHER_ID}`)) return null;
         if (button.closest(TURN_CONTAINER)) return null;
 
-        if (testId(button).includes('share')) return button;
+        if (testId(button).includes('share') || button.getAttribute('aria-label') === 'Share') return button;
         return normalizeText(button) === 'Share' ? button : null;
     }
 
@@ -334,13 +345,37 @@
         return null;
     }
 
-    function createLauncher(doc, actions) {
+    // Look only in conversation controls. A temporary chat can have a disabled
+    // Save chat button in a wrapper instead of the usual row of actions.
+    function headerActions(doc) {
+        const titlebar = '[data-app-shell-main-titlebar] [data-app-shell-header-obstacle]';
+        const selectors = [
+            '#conversation-header-actions, [data-testid="thread-header-right-actions"], [data-test-id="thread-header-right-actions"]',
+            `${titlebar} .gap-toolbar-action`,
+            `${titlebar} .pointer-events-auto`
+        ];
+        for (const selector of selectors) {
+            for (const group of doc.querySelectorAll(selector)) {
+                if (group.closest(`${TURN_CONTAINER}, nav, aside, [role="navigation"], [role="menu"], button, a`)) continue;
+                if (isVisible(group)) return group;
+            }
+        }
+        return null;
+    }
+
+    function createLauncher(doc, actions, inHeader) {
         const launcher = doc.createElement('button');
         launcher.id = LAUNCHER_ID;
         launcher.type = 'button';
         launcher.setAttribute('aria-haspopup', 'menu');
+        launcher.setAttribute('aria-expanded', 'false');
         launcher.title = 'Export this conversation';
-        launcher.style.cssText = [
+        launcher.style.cssText = (inHeader ? [
+            'display:inline-flex', 'align-items:center', 'gap:6px', 'padding:6px 10px',
+            'border:1px solid var(--border-light, rgba(127,127,127,.3))', 'border-radius:8px',
+            'background:transparent', 'color:inherit', 'font:inherit', 'font-size:14px',
+            'white-space:nowrap', 'cursor:pointer', 'pointer-events:auto', '-webkit-app-region:no-drag'
+        ] : [
             'position:fixed', 'bottom:20px', 'right:20px', 'z-index:99999',
             'display:flex', 'align-items:center', 'gap:8px',
             'padding:10px 14px', 'border:0', 'border-radius:999px',
@@ -348,7 +383,7 @@
             'font-family:ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
             'font-size:14px', 'font-weight:600',
             'box-shadow:0 2px 8px rgba(0,0,0,.25)'
-        ].join(';');
+        ]).join(';');
 
         const glyph = renderIcon(doc, ICONS.download);
         if (glyph) launcher.appendChild(glyph);
@@ -359,7 +394,7 @@
         launcher.addEventListener('click', event => {
             event.preventDefault();
             event.stopPropagation();
-            if (doc.getElementById(MENU_ID)) {
+            if (menuAnchors.get(doc.getElementById(MENU_ID)) === launcher) {
                 closeShareMenu(doc);
                 return;
             }
@@ -368,32 +403,29 @@
         return launcher;
     }
 
-    // Writing an unchanged style value still queues a mutation record, which
-    // would feed our own observer back into this function forever.
-    function setLauncherVisible(launcher, visible) {
-        const display = visible ? 'flex' : 'none';
-        if (launcher.style.display !== display) launcher.style.display = display;
-    }
-
-    // Native menu integration depends on a ChatGPT affordance that enterprise
-    // policies can remove entirely. The launcher is the guaranteed entry point:
-    // it appears whenever no share control is on the page (issue #31).
+    // Prefer an Export action beside the chat controls. Without a usable
+    // header keep a floating entry point for temporary and managed chats.
     function syncLauncher(doc, actions, state) {
+        if (!doc.body) return null;
+        const menuAnchor = menuAnchors.get(doc.getElementById(MENU_ID));
+        if (menuAnchor && !menuAnchor.isConnected) closeShareMenu(doc);
         const launcher = doc.getElementById(LAUNCHER_ID);
         if (!state.forced && (findHeaderShareButton(doc) || !state.hasConversation())) {
-            if (launcher) setLauncherVisible(launcher, false);
-            return launcher;
-        }
-        if (!doc.body) return null;
-        if (launcher) {
-            setLauncherVisible(launcher, true);
-            return launcher;
+            if (launcher && menuAnchor === launcher) closeShareMenu(doc);
+            launcher?.remove();
+            return null;
         }
         if (state.launcherDelay > 0 && doc.defaultView.Date.now() - state.startedAt < state.launcherDelay) {
             return null;
         }
-        const mounted = createLauncher(doc, actions);
-        doc.body.appendChild(mounted);
+        const host = state.forced ? doc.body : headerActions(doc) || doc.body;
+        // Avoid triggering our own observer again when nothing has changed.
+        if (launcher?.parentElement === host) return launcher;
+        if (launcher && menuAnchor === launcher) closeShareMenu(doc);
+        launcher?.remove();
+        const mounted = createLauncher(doc, actions, host !== doc.body);
+        if (host === doc.body) host.appendChild(mounted);
+        else host.prepend(mounted);
         return mounted;
     }
 
@@ -537,7 +569,7 @@
             });
             observer.observe(doc.documentElement, {
                 attributes: true,
-                attributeFilter: ['class', 'hidden', 'style', 'data-state'],
+                attributeFilter: ['class', 'hidden', 'style', 'data-state', 'disabled', 'aria-disabled', 'aria-hidden', 'inert'],
                 childList: true,
                 subtree: true
             });
