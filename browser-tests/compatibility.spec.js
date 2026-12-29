@@ -105,6 +105,25 @@ for (const provider of ['chatgpt', 'gemini']) {
     }
 }
 
+test('only decoded images are packaged when lazy sources arrive late or never load', async ({ page }) => {
+    await mount(page, {
+        turns: '<div data-message-author-role="assistant"><p>Cover art</p><img id="cover" alt="Cover"><img alt="Back cover" width="90" height="40"></div>'
+    });
+    const bytes = Buffer.from(png.split(',')[1], 'base64');
+    await page.route('https://chatgpt.com/cover.png', route => route.fulfill({ contentType: 'image/png', body: bytes }));
+    const result = await page.evaluate(async () => {
+        setTimeout(() => { document.getElementById('cover').dataset.src = '/cover.png'; }, 60);
+        const { files, content, conversation } = await window.ChatExporterEngine.exportConversationFull({
+            format: 'markdown', chatGptMetadata: false, scroll: false, awaitStreaming: false, notify: false, download: false
+        });
+        return { images: files.filter(item => item.path.startsWith('images/')).map(item => Array.from(item.data)),
+            content, report: conversation.imageReport };
+    });
+    expect(result.images).toEqual([Array.from(bytes)]);
+    expect(result.content).toContain('[Image: Back cover]');
+    expect(result.report).toMatchObject({ lateSources: 1, embedded: 1, unavailable: 1 });
+});
+
 test('text-only Markdown still downloads a plain file', async ({ page }) => {
     const errors = await mount(page, { turns: '<div data-message-author-role="user">Text only 👍</div>' });
     const downloading = page.waitForEvent('download');

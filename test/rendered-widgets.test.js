@@ -18,6 +18,16 @@ function page(t, markup, source = '', metadata = {}) {
 
 const turn = body => '<div data-message-author-role="assistant" data-message-id="reply">' + body + '</div>';
 
+test('unterminated SVG comments and attributes stop without repeated scanning', { timeout: 3000 }, async t => {
+    const images = ['<!--'.repeat(48000), '<![CDATA['.repeat(21000), '<svg width="' + " y='q".repeat(35000) + '>'];
+    const body = images.map(xml => '<img alt="Chart" src="data:image/svg+xml,' + encodeURIComponent(xml) + '">').join('');
+    const options = page(t, turn('<div data-d-component="card">' + body + '</div>'), 'Original');
+    const result = await engine.exportConversationFull({ ...options, format: 'zip' });
+    assert.match(result.content, /Original/);
+    assert.doesNotMatch(result.content, /data:image\/svg|CDATA/);
+    assert.equal(result.missingFiles.length, 3);
+});
+
 test('widget bookkeeping never removes repeated code blocks, even beside a genuine citation', async t => {
     const code = '```sql\n  select 42;\n```';
     const marker = '\ue200cite\ue202search1\ue201';
@@ -69,7 +79,7 @@ test('live controls, charts, images and accessible SVG labels reach the ZIP with
     options.document.querySelector('input[type=checkbox]').indeterminate = true;
     const result = await engine.exportConversationFull({ ...options, format: 'zip', debugWidgets: true });
     assert.match(result.content, /\| North \| 12 kWh \|\n\| South \| 20 kWh \|/);
-    assert.match(result.content, /Price\s+701\.15/);
+    assert.match(result.content, /- Price — 701\.15/);
     assert.match(result.content, /\[-\]\s+Include delivery/);
     assert.match(result.content, /Capacity: 62/);
     assert.match(result.content, /✓ Premium/);
@@ -156,4 +166,89 @@ test('hidden widget ancestors and unrelated forms cannot add live values to expo
     const conversation = engine.extractConversation({ ...options, debugWidgets: true });
     assert.equal(conversation.messages[0].content, 'Visible');
     assert.deepEqual(conversation.widgetDiagnostics, { widgets: 1, controls: 0, unknown: 0, unresolved: 0 });
+});
+
+test('named calculator values, mixed labels and multiple slider handles retain their live state', t => {
+    const options = page(t, turn('<div data-d-component="card"><span hidden id="name">Daily budget</span>' +
+        '<span id="unit">EUR</span><input aria-labelledby="name unknown unit" type="number" value="10">' +
+        '<div data-d-component="slider"><span role="slider" aria-valuenow="2" aria-valuemin="1" aria-valuemax="7"></span>' +
+        '<span role="slider" aria-valuenow="5"></span><span data-mark>days</span></div>' +
+        '<label><input type="checkbox">Read <strong>conditions</strong></label>' +
+        '<div data-d-component="grid"><div data-d-component="grid-item">' +
+        '<span data-d-component="caption">Projected cost</span><h1 data-d-component="title"><b>€</b><b>144</b></h1>' +
+        '</div></div></div>'));
+    options.document.querySelector('input').value = '48';
+    options.document.querySelector('[type=checkbox]').indeterminate = true;
+    const message = engine.extractConversation(options).messages[0].content;
+    assert.match(message, /\*\*Inputs\*\*\n\nDaily budget EUR — 48/);
+    assert.match(message, /2 to 5 · Range 1 to 7 · days/);
+    assert.match(message, /- \(partially checked\) Read \*\*conditions\*\*/);
+    assert.match(message, /\*\*Results\*\*\n\n- Projected cost\n\n  \*\*€144\*\*/);
+    const html = engine.extractConversation({ ...options, format: 'html' }).messages[0].content;
+    assert.match(html, /<p>Daily budget EUR — 48<\/p>/);
+    assert.doesNotMatch(html, /<input|aria-labelledby|role="slider"/);
+});
+
+test('widget fields styled out of view and outside ARIA references cannot leak values', t => {
+    const options = page(t, turn('<style>.private-field{display:none}</style><span hidden id="outside">PRIVATE LABEL</span>' +
+        '<div data-d-component="card"><section class="private-field"><input value="css-secret"></section>' +
+        '<input value="sr-secret" class="sr-only"><input aria-labelledby="outside" value="public">' +
+        '<button role="checkbox" aria-checked="true" aria-label="Read [details](javascript:bad)"></button></div>'));
+    const content = engine.extractConversation(options).messages[0].content;
+    assert.match(content, /public/);
+    assert.ok(content.includes('[x] Read \\[details\\]\\(javascript:bad\\)'));
+    assert.doesNotMatch(content, /PRIVATE LABEL|secret/);
+});
+
+test('choice and card lists retain prose order, code whitespace and literal Markdown image examples', async t => {
+    const example = '![sample](data:image/png;base64,' + png + ')';
+    const body = '<div data-d-component="card"><button data-d-component="pressable">Alpha</button>' +
+        '<button data-d-component="pressable" aria-pressed="true"><p>Beta</p><pre><code>first  \n\n\n' + example +
+        '</code></pre></button>Explanation<button data-d-component="pressable">Gamma</button>' +
+        '<button data-d-component="button" disabled>Save</button><img alt="Real" src="data:image/png;base64,' + png + '"></div>';
+    const options = page(t, turn(body), 'Stored');
+    const result = await engine.exportConversationFull({ ...options, format: 'zip' });
+    assert.match(result.content, /\*\*Options\*\*[\s\S]*- Alpha[\s\S]*- ✓ Beta/);
+    assert.match(result.content, /first  \n  \n  \n  !\[sample\]/);
+    assert.ok(result.content.includes(example));
+    assert.match(result.content, /Explanation[\s\S]*Gamma[\s\S]*Action: \(disabled\) Save/);
+    assert.match(result.content, /!\[Real\]\(images\/image-001\.png\)/);
+});
+
+test('late image sources resolve beside a missing image without saving a signed URL', async t => {
+    const options = page(t, turn('<div data-d-component="card"><p>Keep this text</p>' +
+        '<img alt="Available"><img alt="Missing"><img alt="Temporary" src="https://example.org/image.png?sig=secret"></div>'), source, stored);
+    setTimeout(() => options.document.querySelector('img').setAttribute('data-src', 'data:image/png;base64,' + png), 15);
+    const { content, files } = await engine.exportConversationFull({ ...options, format: 'zip', debugWidgets: true });
+    assert.match(content, /Keep this text/);
+    assert.match(content, /!\[Available\]\(images\/image-001.png\)/);
+    assert.match(content, /\[Image: Missing\]/);
+    const record = JSON.parse(files.find(file => file.path === 'conversation.json').data);
+    assert.equal(record.complete, false);
+    assert.equal(record.missingFiles.length, 2);
+    assert.ok(files.some(file => file.path === 'missing-files.txt'));
+    assert.doesNotMatch(content + JSON.stringify(record), /secret|example.org\/image/);
+});
+
+test('a reversed timeline holds the older edge while awaiting a late history batch', async t => {
+    const options = page(t, '<div data-message-author-role="user" data-message-id="old">Placeholder</div>',
+        'Plain caption', { model_dil_v2: {} });
+    const main = options.document.querySelector('main');
+    main.style.cssText = 'display:flex;flex-direction:column-reverse;overflow-y:auto';
+    let offset = 0, height = 900, loading;
+    Object.defineProperties(main, {
+        scrollHeight: { get: () => height }, clientHeight: { value: 300 },
+        scrollTop: { get: () => offset, set(value) {
+            offset = Math.max(300 - height, Math.min(0, value));
+            if (offset === -600 && !loading) loading = setTimeout(() => {
+                if (offset === -600) height = 1200;
+            }, 50);
+            if (offset < -600) main.innerHTML = turn(chart);
+        } }
+    });
+    const result = await engine.extractConversationFull({ ...options, scroll: true, historyWait: 100, renderQuiet: 2, scrollDelay: 5 });
+    assert.match(result.messages[0].content, /North/);
+    assert.equal(result.complete, true);
+    assert.equal(result.widgetScanEvidence.olderHistoryLoads, 1);
+    assert.equal(offset, 0);
 });
