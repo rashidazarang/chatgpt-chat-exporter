@@ -25,6 +25,8 @@ test('release packaging removes stale files and checksums every distributed file
         .map(entry => path.relative(destination, path.join(entry.parentPath, entry.name)).split(path.sep).join('/'))
         .filter(file => file !== 'SHA256SUMS');
     assert.deepEqual(actual.sort(), manifest.sort());
+    assert.ok(manifest.includes('exporter-zip.js'));
+    assert.ok(manifest.includes('public/bookmarklets/chatgpt-zip.txt'));
     execFileSync(process.execPath, ['scripts/package-release.js'], { cwd: root });
     assert.equal(fs.readFileSync(path.join(destination, 'SHA256SUMS'), 'utf8'), sums);
 });

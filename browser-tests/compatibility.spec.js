@@ -21,7 +21,7 @@ function fixture(provider, extra = '', turnsOverride) {
 }
 
 // Every request is intercepted: CI has no provider account, live chat, or token.
-async function mount(page, { provider = 'chatgpt', script = 'src/extraction-engine.js', extra = '', strict = false, payload, turns, html } = {}) {
+async function mount(page, { provider = 'chatgpt', script = 'src/extraction-engine.js', extra = '', strict = false, payload, turns, html, files = false } = {}) {
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     const body = html
@@ -32,6 +32,16 @@ async function mount(page, { provider = 'chatgpt', script = 'src/extraction-engi
         const url = new URL(route.request().url());
         if (url.pathname === '/__bundle.js') return route.fulfill({ contentType: 'application/javascript', body: bundle });
         if (url.pathname === '/api/auth/session') return route.fulfill({ json: { accessToken: 'synthetic-fixture-token' } });
+        if (files && url.pathname === '/backend-api/files/download/file-data') {
+            return route.fulfill({ contentType: 'text/csv', body: 'id,name\n1,Ada' });
+        }
+        if (files && url.pathname.endsWith('/interpreter/download')) {
+            if (url.searchParams.get('message_id') !== 'm1' || url.searchParams.get('sandbox_path') !== '/mnt/data/report.txt') {
+                return route.fulfill({ status: 404 });
+            }
+            return route.fulfill({ json: { download_url: 'https://chatgpt.com/backend-api/estuary/content?id=file-1&sig=signature-value' } });
+        }
+        if (files && url.pathname === '/backend-api/estuary/content') return route.fulfill({ contentType: 'text/plain', body: 'Report contents' });
         if (url.pathname.startsWith('/backend-api/conversation/') && payload) return route.fulfill({ json: payload });
         if (route.request().isNavigationRequest() && url.pathname !== '/export.html') {
             return route.fulfill({ contentType: 'text/html', body, headers: strict ? {
@@ -108,6 +118,7 @@ test('text-only Markdown still downloads a plain file', async ({ page }) => {
 });
 
 const runners = [
+    ['chatgpt-zip', 'exporter-zip.js'],
     ['chatgpt-markdown', 'exporter-markdown.js'], ['chatgpt-html', 'exporter-html.js'],
     ['chatgpt-pdf', 'exporter-pdf.js'], ['gemini-markdown', 'gemini-exporter-markdown.js']
 ];
@@ -133,7 +144,37 @@ for (const [id, script] of runners) {
 }
 
 for (const script of ['chatgpt-markdown-exporter.user.js', 'chatgpt-pdf-exporter.user.js']) {
-    for (const label of ['Export to Markdown', 'Export to PDF']) {
+    test(`${script}: temporary chat header offers an export-only menu and yields to native Share`, async ({ page }) => {
+        const errors = await mount(page, {
+            script, strict: true,
+            extra: `<header><div data-app-shell-main-titlebar><div data-app-shell-header-obstacle>
+                <div class="pointer-events-auto"><span><button disabled>Save chat</button></span></div>
+            </div></div></header>`
+        });
+        const header = page.locator('header .pointer-events-auto');
+        const launcher = header.getByRole('button', { name: 'Export', exact: true });
+        await launcher.click();
+        const menu = page.getByRole('menu', { name: 'Conversation export options' });
+        await expect(menu.getByRole('menuitem')).toHaveText(['Export all (.zip)', 'Export to Markdown', 'Export to PDF']);
+        const downloading = page.waitForEvent('download');
+        await menu.getByText('Export all (.zip)', { exact: true }).click();
+        const files = readZip(await fs.readFile(await (await downloading).path()));
+        expect(JSON.parse(files.get('conversation.json').toString()).messages).toHaveLength(3);
+        await launcher.click();
+        await header.evaluate(group => {
+            const share = document.createElement('button');
+            share.setAttribute('data-testid', 'share-chat-button');
+            share.textContent = 'Compartir';
+            group.append(share);
+        });
+        await expect(launcher).toHaveCount(0);
+        await expect(menu).toHaveCount(0);
+        await header.getByText('Compartir').click();
+        await expect(menu.getByText('Share…', { exact: true })).toBeVisible();
+        expect(errors).toEqual([]);
+    });
+
+    for (const label of ['Export all (.zip)', 'Export to Markdown', 'Export to PDF']) {
         test(`${script}: ${label} without Share under strict CSP and Trusted Types`, async ({ page, browserName }) => {
             const errors = await mount(page, { script, strict: true });
             if (browserName === 'chromium') {
@@ -147,11 +188,35 @@ for (const script of ['chatgpt-markdown-exporter.user.js', 'chatgpt-pdf-exporter
             await expect(page.locator('#chat-exporter-share-menu svg')).toHaveCount(3);
             const downloading = page.waitForEvent('download');
             await page.getByRole('menuitem', { name: label, exact: true }).click();
-            expect(await downloadedText(await downloading)).toContain('Synthetic prompt');
+            const download = await downloading;
+            expect(await downloadedText(download)).toContain('Synthetic prompt');
+            if (label === 'Export all (.zip)') {
+                expect(download.suggestedFilename()).toMatch(/\.zip$/);
+                const files = readZip(await fs.readFile(await download.path()));
+                const pdf = [...files].find(([name]) => name.endsWith('.pdf'));
+                expect(pdf?.[1].subarray(0, 5).toString()).toBe('%PDF-');
+                expect(files.get('images/image-001.png')).toEqual(Buffer.from(png.split(',')[1], 'base64'));
+            }
             expect(errors).toEqual([]);
         });
     }
 }
+
+test('userscript native conversation menu downloads a ZIP even for text-only chats', async ({ page }) => {
+    const errors = await mount(page, {
+        script: 'chatgpt-markdown-exporter.user.js',
+        turns: '<div data-message-author-role="user">Text only 👍</div>',
+        extra: `<div role="menu">
+            <button role="menuitem" data-testid="share-chat-menu-item" aria-label="Compartir">Compartir</button>
+        </div>`
+    });
+    const downloading = page.waitForEvent('download');
+    await page.getByRole('menuitem', { name: 'Export all (.zip)', exact: true }).click();
+    const download = await downloading;
+    expect(download.suggestedFilename()).toMatch(/\.zip$/);
+    expect(await downloadedText(download)).toContain('Text only 👍');
+    expect(errors).toEqual([]);
+});
 
 function conversation(count) {
     const mapping = {};
@@ -162,6 +227,32 @@ function conversation(count) {
     };
     return { current_node: `n${count - 1}`, mapping };
 }
+
+test('ZIP runner packages a stored chat with uploads, generated files and an expired attachment', async ({ page }) => {
+    const payload = conversation(1243);
+    payload.mapping.n0.message.metadata.attachments = [
+        { id: 'file-data', name: 'input.csv', mime_type: 'text/csv' },
+        { id: 'file-gone', name: 'expired.docx' }
+    ];
+    payload.mapping.n1.message.content.parts.push('[Report](sandbox:/mnt/data/report.txt)');
+    const downloading = page.waitForEvent('download');
+    const errors = await mount(page, { payload, script: 'exporter-zip.js', strict: true, files: true });
+    const download = await downloading;
+    expect(download.suggestedFilename()).toMatch(/\.zip$/);
+    const bytes = await fs.readFile(await download.path());
+    const files = readZip(bytes);
+    expect(files.get('files/001-input.csv').toString()).toBe('id,name\n1,Ada');
+    expect(files.get('files/002-report.txt').toString()).toBe('Report contents');
+    expect(files.get('missing-files.txt').toString()).toContain('expired.docx');
+    const log = JSON.parse(files.get('conversation.json'));
+    expect(log.messages).toHaveLength(1243);
+    expect(log.messages[1].content).toContain('[Report](files/002-report.txt)');
+    expect(log.messages.at(-1).content).toContain('Synthetic turn 1242');
+    const pdf = [...files].find(([path]) => path.endsWith('.pdf'))[1].toString('latin1');
+    expect(pdf).toContain('Synthetic turn 1242');
+    expect(bytes.toString()).not.toMatch(/synthetic-fixture-token|signature-value/);
+    expect(errors).toEqual([]);
+});
 
 test('1,243-message payload preserves every turn, order and timestamps without scrolling', async ({ page }) => {
     await mount(page, { payload: conversation(1243) });

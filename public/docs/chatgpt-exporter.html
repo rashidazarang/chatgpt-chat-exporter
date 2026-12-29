@@ -17,6 +17,11 @@
     <meta property="twitter:image" content="https://chatgpt-chat-exporter.vercel.app/assets/og/og-docs.png" />
     <link rel="stylesheet" href="/assets/css/theme.css" />
     <script src="/assets/js/nav.js" defer></script>
+    <style>
+        @media (min-width: 768px) and (max-width: 1080px) {
+            .nav-links { flex-wrap: wrap; gap: 0.5rem 1rem; }
+        }
+    </style>
 
     <script type="application/ld+json">
     {
@@ -28,7 +33,7 @@
         "name": "Rashid Azarang"
       },
       "datePublished": "2025-01-07",
-      "dateModified": "2025-01-07",
+      "dateModified": "2026-12-29",
       "description": "Documentation for installing and using the ChatGPT Exporter userscripts and console workflows."
     }
     </script>
@@ -53,7 +58,7 @@
                 <a href="/compare/chatgpt-exporter-vs-extensions">Comparison</a>
                 <a href="/guide/export-all-chatgpt-data">Data Export</a>
                 <a href="/docs/chatgpt-exporter">Docs</a>
-                <a class="nav-cta" href="https://greasyfork.org/en/scripts/530789-chatgpt-chat-exporter-markdown?utm_source=site&utm_medium=nav&utm_campaign=chatgpt_exporter">Install Markdown</a>
+                <a class="nav-cta" href="https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/chatgpt-markdown-exporter.user.js">Install exporter</a>
             </nav>
         </div>
     </header>
@@ -64,10 +69,10 @@
         </div>
 
         <h1>ChatGPT Exporter Documentation</h1>
-        <div class="meta">Install, update, and customize the open-source exporter • Last updated September 29, 2026</div>
+        <div class="meta">Version 1.3.0 • Updated December 29, 2026</div>
 
         <div class="intro">
-            <p>This documentation covers the userscript installation flow, console snippet, Gemini support, troubleshooting, and release history for <strong>ChatGPT Exporter</strong>.</p>
+            <p>Choose <strong>Export all (.zip)</strong> to save the current ChatGPT conversation, including a PDF, Markdown, JSON and available attachments. Even text-only chats download as a ZIP with this action.</p>
             <p>For an overview or feature comparison, read the <a href="/chatgpt-exporter">landing page</a>. For step-by-step tutorials, visit the <a href="/how-to/export-chatgpt-to-markdown">Markdown</a> or <a href="/how-to/export-chatgpt-to-pdf">PDF</a> guides.</p>
         </div>
 
@@ -75,7 +80,8 @@
             <strong>On this page</strong>
             <ul>
                 <li><a href="#quick-start">Quick start (userscript)</a></li>
-                <li><a href="#console-method">Console method</a></li>
+                <li><a href="#archive">Inside the ZIP</a></li>
+                <li><a href="#console-method">Console and bookmarklet</a></li>
                 <li><a href="#gemini">Gemini support</a></li>
                 <li><a href="#troubleshooting">Troubleshooting</a></li>
                 <li><a href="#releases">Release highlights</a></li>
@@ -87,27 +93,39 @@
             <h2>Quick start (userscript)</h2>
             <div class="card">
                 <ol>
-                    <li>Install a userscript manager: <a href="https://www.tampermonkey.net/" target="_blank" rel="noopener">Tampermonkey</a> or <a href="https://violentmonkey.github.io/" target="_blank" rel="noopener">Violentmonkey</a>.</li>
-                    <li>Install the exporter script from GreasyFork:
-                        <ul>
-                            <li><a href="https://greasyfork.org/en/scripts/530789-chatgpt-chat-exporter-markdown" target="_blank" rel="noopener">Markdown exporter</a></li>
-                            <li><a href="https://greasyfork.org/en/scripts/530790-chatgpt-chat-exporter-pdf" target="_blank" rel="noopener">PDF exporter</a></li>
-                        </ul>
-                    </li>
-                    <li>Open ChatGPT, refresh once, and choose <strong>Export to Markdown</strong> or <strong>Export to PDF</strong> from the conversation menu. If sharing is unavailable, use the floating <strong>Export</strong> button.</li>
+                    <li>Install a userscript manager such as <a href="https://www.tampermonkey.net/" target="_blank" rel="noopener">Tampermonkey</a> or <a href="https://violentmonkey.github.io/" target="_blank" rel="noopener">Violentmonkey</a>.</li>
+                    <li>Install or update either the <a href="https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/chatgpt-markdown-exporter.user.js">Markdown userscript</a> or the <a href="https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/chatgpt-pdf-exporter.user.js">PDF userscript</a>. Both offer the same three actions.</li>
+                    <li>Reload the ChatGPT conversation and choose <strong>Export all (.zip)</strong> from the conversation or Share menu. If sharing is unavailable, use <strong>Export</strong> in the header or bottom-right corner.</li>
+                    <li>Keep the conversation tab in front until the download finishes.</li>
                 </ol>
-                <p>Updates arrive automatically; your manager will prompt you before applying new versions.</p>
+                <p>With the userscript running, you can also enter <code>ChatExporter.zip()</code> in the browser console.</p>
+            </div>
+        </section>
+
+        <section id="archive">
+            <h2>Inside the ZIP</h2>
+            <div class="card">
+                <p>Extract the archive before opening the transcript. Keep the folders beside it so local links work.</p>
+                <ul>
+                    <li>Open the <code>.pdf</code> directly for reading and printing, or edit the <code>.md</code> transcript.</li>
+                    <li><code>conversation.json</code> contains the visible transcript and local references to saved attachments.</li>
+                    <li><code>images/</code> and <code>files/</code> contain available images, uploads and generated files. These folders appear when the exporter can save their contents.</li>
+                    <li>If the exporter cannot retrieve a file, check <code>missing-files.txt</code> for details.</li>
+                </ul>
+                <p>This archive covers one conversation. For an account backup, see <a href="/guide/export-all-chatgpt-data">OpenAI’s data export</a>.</p>
             </div>
         </section>
 
         <section id="console-method">
-            <h2>Console method</h2>
+            <h2>Console and bookmarklet</h2>
             <div class="card">
-                <p>For restricted environments or quick one-off exports, run the exporter from the browser console without installing anything.</p>
+                <h3>ZIP without a userscript</h3>
+                <p>Review and copy the complete <a href="https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/exporter-zip.js">exporter-zip.js</a> script. Open the ChatGPT conversation, go to Developer Tools → Console, paste the script and press Enter. Keep the tab in front while the archive downloads.</p>
+                <p>For repeated exports, use the <a href="/bookmarklets/">bookmarklet installer</a> or paste all of <a href="https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/public/bookmarklets/chatgpt-zip.txt">chatgpt-zip.txt</a> into the URL field of a new bookmark. Click the bookmark on the conversation page. Replace it when upgrading. If your browser limits bookmark length, use the userscript or console.</p>
                 <h3>Markdown console exporter</h3>
                 <p>Copy the complete <a href="https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/exporter-markdown.js">Markdown exporter</a>, open Developer Tools (F12), paste it into the Console, and press Enter. Text-only conversations download as <code>.md</code>. Conversations with available image bytes download as <code>.zip</code>.</p>
                 <h3>PDF console exporter</h3>
-                <p>Run the complete <a href="https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/exporter-pdf.js">PDF exporter</a> in the same way. Open its downloaded HTML file, then use Print / Save as PDF.</p>
+                <p>Run the complete <a href="https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/exporter-pdf.js">PDF exporter</a> in the same way. Open its downloaded HTML file, then choose Print → Save as PDF. For a regular web page, run <a href="https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/exporter-html.js">exporter-html.js</a>.</p>
             </div>
         </section>
 
@@ -128,15 +146,19 @@
             <div class="grid">
                 <div class="card">
                     <h3>Export button missing</h3>
-                    <p>Ensure the script is enabled and refresh the tab. In Tampermonkey, the icon should be green on ChatGPT/Gemini domains.</p>
+                    <p>Enable either ChatGPT userscript, check that your manager shows v1.3.0 or later and reload the conversation. For Gemini, use the Markdown console exporter.</p>
                 </div>
                 <div class="card">
                     <h3>Partial exports</h3>
-                    <p>Expand all messages before exporting. Collapsed responses are skipped because the DOM isn’t loaded.</p>
+                    <p>Let the last answer finish and keep the tab in front while exporting. If ChatGPT’s saved record is unavailable, the exporter scrolls the page to collect messages.</p>
                 </div>
                 <div class="card">
-                    <h3>Images & attachments</h3>
-                    <p>Markdown with image bytes downloads as a ZIP containing the document and an <code>images/</code> folder. Extract it and keep the folder beside the document. Image files can be opened or copied individually. Unavailable images remain links or readable placeholders.</p>
+                    <h3>Only Markdown downloaded</h3>
+                    <p><strong>Export to Markdown</strong> saves a single <code>.md</code> file or bundles it with available images. Choose <strong>Export all (.zip)</strong> for the PDF, JSON and other attachments.</p>
+                </div>
+                <div class="card">
+                    <h3>Missing attachments</h3>
+                    <p>Check <code>missing-files.txt</code> in the extracted archive. Retry from the signed-in chat while the files are still accessible. Expired downloads may no longer be available from ChatGPT.</p>
                 </div>
                 <div class="card">
                     <h3>Styling tweaks</h3>
@@ -147,6 +169,9 @@
 
         <section id="releases">
             <h2>Release highlights</h2>
+            <div class="release">
+                <strong>v1.3.0</strong> — Export one chat as a ZIP from either userscript, the console or a bookmarklet.
+            </div>
             <div class="release">
                 <strong>v0.6.0</strong> — Modern ChatGPT code blocks, MathJax/KaTeX, table export, and Gemini selector refresh. (<a href="https://github.com/rashidazarang/chatgpt-chat-exporter/releases" target="_blank" rel="noopener">Release notes</a>)
             </div>
@@ -165,9 +190,9 @@
             <h2>Privacy & security</h2>
             <div class="callout">
                 <ul>
-                    <li>Runs in your browser, with optional authenticated reads from ChatGPT and image downloads from the provider’s CDN; no conversation content is sent to this project.</li>
+                    <li>The exporter uses your current session to read the conversation and its files from ChatGPT. Files may come from the provider’s CDN. The exporter sends no chat content to this project.</li>
                     <li>Open-source under MIT — audit every line on <a href="https://github.com/rashidazarang/chatgpt-chat-exporter" target="_blank" rel="noopener">GitHub</a>.</li>
-                    <li>No analytics, telemetry, or third-party dependencies beyond the userscript manager/CDN.</li>
+                    <li>Review the contents before sharing. The archive can include private uploads and generated files. Opening remote image links may contact their original hosts.</li>
                 </ul>
             </div>
         </section>

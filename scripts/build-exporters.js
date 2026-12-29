@@ -2,7 +2,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const repoRoot = path.resolve(__dirname, '..');
-const engineSource = fs.readFileSync(path.join(repoRoot, 'src', 'extraction-engine.js'), 'utf8').trim();
+// Inline the same function used by Node so every installer works offline.
+const pdfSource = require('../src/archive-pdf').toString();
+const engineSource = fs.readFileSync(path.join(repoRoot, 'src', 'extraction-engine.js'), 'utf8').trim()
+    .replace(/^    const renderArchivePdf = .*;$/m, () => indent(pdfSource, 4));
+if (!engineSource.includes(pdfSource.split('\n')[0])) throw new Error('PDF renderer was not bundled.');
 const userscriptUiSource = fs.readFileSync(path.join(repoRoot, 'src', 'userscript-ui.js'), 'utf8').trim();
 const progressOverlaySource = fs.readFileSync(path.join(repoRoot, 'src', 'progress-overlay.js'), 'utf8').trim();
 const { version } = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
@@ -22,6 +26,8 @@ function runner(provider, format) {
 
     // Set to false to omit ChatGPT's per-answer reasoning/progress updates.
     const INCLUDE_REASONING = true;
+    // Turn on to log widget counts without logging the chat or its links.
+    const DEBUG_WIDGETS = false;
 
 ${indent(engineSource, 4)}
 
@@ -35,6 +41,7 @@ ${indent(progressOverlaySource, 4)}
         provider: '${provider}',
         format: '${format}',
         includeReasoning: INCLUDE_REASONING,
+        debugWidgets: DEBUG_WIDGETS,
         onProgress: progress.onProgress
     }).catch(error => {
         progress.destroy();
@@ -125,6 +132,7 @@ function indent(value, spaces) {
 }
 
 const outputs = new Map([
+    ['exporter-zip.js', runner('chatgpt', 'zip')],
     ['exporter-markdown.js', runner('chatgpt', 'markdown')],
     ['exporter-html.js', runner('chatgpt', 'html')],
     ['exporter-pdf.js', runner('chatgpt', 'pdf')],
@@ -132,12 +140,12 @@ const outputs = new Map([
     ['selector-doctor.js', doctor()],
     ['chatgpt-markdown-exporter.user.js', userscript(
         'ChatGPT Chat Exporter - Markdown',
-        'Export ChatGPT conversations to Markdown or PDF from the native conversation menus',
+        'Save a ChatGPT conversation as ZIP with Markdown, PDF, JSON and attachments, or export individual formats',
         'chatgpt-markdown-exporter.user.js'
     )],
     ['chatgpt-pdf-exporter.user.js', userscript(
         'ChatGPT Chat Exporter - PDF',
-        'Export ChatGPT conversations to Markdown or PDF from the native conversation menus',
+        'Save a ChatGPT conversation as ZIP with Markdown, PDF, JSON and attachments, or export individual formats',
         'chatgpt-pdf-exporter.user.js'
     )]
 ]);

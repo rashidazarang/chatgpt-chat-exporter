@@ -13,7 +13,7 @@
 
     const MENU_ID = 'chat-exporter-share-menu';
     const LAUNCHER_ID = 'chat-exporter-launcher';
-    const NATIVE_ITEM_ATTRIBUTE = 'data-chat-exporter-item';
+    const EXPORT_ITEM_ATTRIBUTE = 'data-chat-exporter-item';
     const INSTALL_FLAG = '__CHAT_EXPORTER_UI_INSTALLED__';
 
     // Milliseconds to let ChatGPT finish rendering its header before deciding
@@ -34,6 +34,10 @@
         link: [
             ['path', { d: 'M10 13a5 5 0 0 0 7.1.1l2-2A5 5 0 0 0 12 4l-1.1 1.1' }],
             ['path', { d: 'M14 11a5 5 0 0 0-7.1-.1l-2 2A5 5 0 0 0 12 20l1.1-1.1' }]
+        ],
+        zip: [
+            ['path', { d: 'M3 4h18v4H3z' }],
+            ['path', { d: 'M5 8v12h14V8M10 12h4' }]
         ],
         markdown: [
             ['path', { d: 'M4 6h16v12H4z' }],
@@ -57,7 +61,8 @@
     }
 
     function isVisible(element) {
-        return Boolean(element && element.getClientRects().length);
+        return Boolean(element?.getClientRects().length && !element.closest('[hidden], [aria-hidden="true"], [inert]') &&
+            element.ownerDocument.defaultView.getComputedStyle(element).visibility !== 'hidden');
     }
 
     // DOMParser is also a Trusted Types sink. Build our fixed SVG geometry
@@ -76,8 +81,24 @@
         return svg;
     }
 
+    // The SPA can replace the header while our menu is open. Track its anchor
+    // so the menu never survives the button it belongs to.
+    const menuAnchors = new WeakMap();
     function closeShareMenu(doc) {
-        doc.getElementById(MENU_ID)?.remove();
+        const menu = doc.getElementById(MENU_ID);
+        if (!menu) return;
+        const anchor = menuAnchors.get(menu);
+        if (anchor?.id === LAUNCHER_ID) anchor.setAttribute('aria-expanded', 'false');
+        menu.remove();
+    }
+
+    // Both the native menu and the launcher offer the full download first.
+    function exportOptions(actions) {
+        return [
+            ['zip', 'Export all (.zip)', actions.exportZip],
+            ['markdown', 'Export to Markdown', actions.exportMarkdown],
+            ['pdf', 'Export to PDF', actions.exportPdf]
+        ];
     }
 
     function createMenuItem(doc, label, icon, action) {
@@ -116,10 +137,13 @@
 
         const menu = doc.createElement('div');
         menu.id = MENU_ID;
+        menuAnchors.set(menu, anchor);
+        if (anchor.id === LAUNCHER_ID) anchor.setAttribute('aria-expanded', 'true');
         menu.setAttribute('role', 'menu');
         menu.setAttribute('aria-label', 'Conversation export options');
         menu.style.cssText = [
             'position:fixed', 'z-index:100000', 'min-width:210px', 'padding:6px',
+            'max-height:calc(100vh - 16px)', 'overflow-y:auto', 'box-sizing:border-box',
             'border:1px solid var(--border-light, rgba(127,127,127,.22))',
             'border-radius:12px', 'background:var(--main-surface-primary, #fff)',
             'color:var(--text-primary, #111)',
@@ -134,28 +158,28 @@
                 closeShareMenu(doc);
                 actions.openNativeShare();
             }));
-        }
-
-        menu.append(
-            createMenuItem(doc, 'Copy link', ICONS.link, async item => {
+            menu.appendChild(createMenuItem(doc, 'Copy link', ICONS.link, async item => {
                 try {
                     await actions.copyLink();
                     item.querySelector('span').textContent = 'Copied!';
-                    doc.defaultView.setTimeout(() => closeShareMenu(doc), 650);
+                    doc.defaultView.setTimeout(() => {
+                        if (menu.isConnected) closeShareMenu(doc);
+                    }, 650);
                 } catch (error) {
                     console.error('[Chat Exporter] Could not copy the conversation link.', error);
                     item.querySelector('span').textContent = 'Copy failed';
                 }
-            }),
-            createMenuItem(doc, 'Export to Markdown', ICONS.markdown, () => {
+            }));
+        }
+
+        for (const [format, label, action] of exportOptions(actions)) {
+            const item = createMenuItem(doc, label, ICONS[format], () => {
                 closeShareMenu(doc);
-                actions.exportMarkdown();
-            }),
-            createMenuItem(doc, 'Export to PDF', ICONS.pdf, () => {
-                closeShareMenu(doc);
-                actions.exportPdf();
-            })
-        );
+                action();
+            });
+            item.setAttribute(EXPORT_ITEM_ATTRIBUTE, format);
+            menu.appendChild(item);
+        }
 
         doc.body.appendChild(menu);
         const anchorRect = anchor.getBoundingClientRect();
@@ -181,7 +205,7 @@
     }
 
     function stripIdentity(item) {
-        for (const attribute of ['data-state', 'id', 'aria-controls', 'aria-expanded', 'aria-haspopup', 'data-testid', 'data-test-id']) {
+        for (const attribute of ['data-state', 'id', 'aria-controls', 'aria-expanded', 'aria-haspopup', 'aria-label', 'aria-labelledby', 'title', 'data-testid', 'data-test-id']) {
             item.removeAttribute(attribute);
         }
         // Nested ids and test ids would make ChatGPT's own queries pick up our
@@ -211,12 +235,12 @@
         return true;
     }
 
-    function cloneNativeItem(doc, template, label, format, action) {
+    function cloneNativeItem(doc, template, format, label, action) {
         const item = template.cloneNode(true);
-        item.setAttribute(NATIVE_ITEM_ATTRIBUTE, format);
+        item.setAttribute(EXPORT_ITEM_ATTRIBUTE, format);
         stripIdentity(item);
         replaceItemLabel(doc, item, label);
-        replaceItemIcon(doc, item, format === 'pdf' ? ICONS.pdf : ICONS.markdown);
+        replaceItemIcon(doc, item, ICONS[format]);
         item.addEventListener('click', event => {
             event.preventDefault();
             event.stopPropagation();
@@ -275,7 +299,7 @@
     function injectConversationMenuItems(doc, root, actions) {
         const menus = findMenus(root).filter(isVisible);
         for (const menu of menus) {
-            if (menu.querySelector(`[${NATIVE_ITEM_ATTRIBUTE}]`)) continue;
+            if (menu.querySelector(`[${EXPORT_ITEM_ATTRIBUTE}]`)) continue;
 
             const shareItem = findShareItem(menu);
             if (!shareItem) continue;
@@ -284,24 +308,9 @@
             const template = findCloneTemplate(menu, shareItem);
             if (!template) continue;
 
-            const markdownItem = cloneNativeItem(
-                doc,
-                template,
-                'Export to Markdown',
-                'markdown',
-                actions.exportMarkdown
-            );
-            const pdfItem = cloneNativeItem(
-                doc,
-                template,
-                'Export to PDF',
-                'pdf',
-                actions.exportPdf
-            );
             // Anchored to Share so exports keep their place in the list even
             // when Share itself is hidden.
-            shareItem.insertAdjacentElement('afterend', pdfItem);
-            shareItem.insertAdjacentElement('afterend', markdownItem);
+            shareItem.after(...exportOptions(actions).map(option => cloneNativeItem(doc, template, ...option)));
         }
     }
 
@@ -318,11 +327,12 @@
     function isHeaderShareButton(element) {
         const button = element?.closest?.('button, [role="button"]');
         if (!button) return null;
-        if (button.closest('[role="menu"], [data-radix-menu-content]')) return null;
+        if (button.matches(':disabled, [aria-disabled="true"]')) return null;
+        if (button.closest('[role="menu"], [data-radix-menu-content], nav, aside, [role="navigation"]')) return null;
         if (button.closest(`#${MENU_ID}, #${LAUNCHER_ID}`)) return null;
         if (button.closest(TURN_CONTAINER)) return null;
 
-        if (testId(button).includes('share')) return button;
+        if (testId(button).includes('share') || button.getAttribute('aria-label') === 'Share') return button;
         return normalizeText(button) === 'Share' ? button : null;
     }
 
@@ -335,13 +345,37 @@
         return null;
     }
 
-    function createLauncher(doc, actions) {
+    // Look only in conversation controls. A temporary chat can have a disabled
+    // Save chat button in a wrapper instead of the usual row of actions.
+    function headerActions(doc) {
+        const titlebar = '[data-app-shell-main-titlebar] [data-app-shell-header-obstacle]';
+        const selectors = [
+            '#conversation-header-actions, [data-testid="thread-header-right-actions"], [data-test-id="thread-header-right-actions"]',
+            `${titlebar} .gap-toolbar-action`,
+            `${titlebar} .pointer-events-auto`
+        ];
+        for (const selector of selectors) {
+            for (const group of doc.querySelectorAll(selector)) {
+                if (group.closest(`${TURN_CONTAINER}, nav, aside, [role="navigation"], [role="menu"], button, a`)) continue;
+                if (isVisible(group)) return group;
+            }
+        }
+        return null;
+    }
+
+    function createLauncher(doc, actions, inHeader) {
         const launcher = doc.createElement('button');
         launcher.id = LAUNCHER_ID;
         launcher.type = 'button';
         launcher.setAttribute('aria-haspopup', 'menu');
+        launcher.setAttribute('aria-expanded', 'false');
         launcher.title = 'Export this conversation';
-        launcher.style.cssText = [
+        launcher.style.cssText = (inHeader ? [
+            'display:inline-flex', 'align-items:center', 'gap:6px', 'padding:6px 10px',
+            'border:1px solid var(--border-light, rgba(127,127,127,.3))', 'border-radius:8px',
+            'background:transparent', 'color:inherit', 'font:inherit', 'font-size:14px',
+            'white-space:nowrap', 'cursor:pointer', 'pointer-events:auto', '-webkit-app-region:no-drag'
+        ] : [
             'position:fixed', 'bottom:20px', 'right:20px', 'z-index:99999',
             'display:flex', 'align-items:center', 'gap:8px',
             'padding:10px 14px', 'border:0', 'border-radius:999px',
@@ -349,7 +383,7 @@
             'font-family:ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
             'font-size:14px', 'font-weight:600',
             'box-shadow:0 2px 8px rgba(0,0,0,.25)'
-        ].join(';');
+        ]).join(';');
 
         const glyph = renderIcon(doc, ICONS.download);
         if (glyph) launcher.appendChild(glyph);
@@ -360,7 +394,7 @@
         launcher.addEventListener('click', event => {
             event.preventDefault();
             event.stopPropagation();
-            if (doc.getElementById(MENU_ID)) {
+            if (menuAnchors.get(doc.getElementById(MENU_ID)) === launcher) {
                 closeShareMenu(doc);
                 return;
             }
@@ -369,32 +403,29 @@
         return launcher;
     }
 
-    // Writing an unchanged style value still queues a mutation record, which
-    // would feed our own observer back into this function forever.
-    function setLauncherVisible(launcher, visible) {
-        const display = visible ? 'flex' : 'none';
-        if (launcher.style.display !== display) launcher.style.display = display;
-    }
-
-    // Native menu integration depends on a ChatGPT affordance that enterprise
-    // policies can remove entirely. The launcher is the guaranteed entry point:
-    // it appears whenever no share control is on the page (issue #31).
+    // Prefer an Export action beside the chat controls. Without a usable
+    // header keep a floating entry point for temporary and managed chats.
     function syncLauncher(doc, actions, state) {
+        if (!doc.body) return null;
+        const menuAnchor = menuAnchors.get(doc.getElementById(MENU_ID));
+        if (menuAnchor && !menuAnchor.isConnected) closeShareMenu(doc);
         const launcher = doc.getElementById(LAUNCHER_ID);
         if (!state.forced && (findHeaderShareButton(doc) || !state.hasConversation())) {
-            if (launcher) setLauncherVisible(launcher, false);
-            return launcher;
-        }
-        if (!doc.body) return null;
-        if (launcher) {
-            setLauncherVisible(launcher, true);
-            return launcher;
+            if (launcher && menuAnchor === launcher) closeShareMenu(doc);
+            launcher?.remove();
+            return null;
         }
         if (state.launcherDelay > 0 && doc.defaultView.Date.now() - state.startedAt < state.launcherDelay) {
             return null;
         }
-        const mounted = createLauncher(doc, actions);
-        doc.body.appendChild(mounted);
+        const host = state.forced ? doc.body : headerActions(doc) || doc.body;
+        // Avoid triggering our own observer again when nothing has changed.
+        if (launcher?.parentElement === host) return launcher;
+        if (launcher && menuAnchor === launcher) closeShareMenu(doc);
+        launcher?.remove();
+        const mounted = createLauncher(doc, actions, host !== doc.body);
+        if (host === doc.body) host.appendChild(mounted);
+        else host.prepend(mounted);
         return mounted;
     }
 
@@ -452,6 +483,7 @@
         };
         const actions = {
             copyLink: options.copyLink || (() => doc.defaultView.navigator.clipboard.writeText(doc.defaultView.location.href)),
+            exportZip: options.exportZip || (() => exportSafely('zip')),
             exportMarkdown: options.exportMarkdown || (() => exportSafely('markdown')),
             exportPdf: options.exportPdf || (() => exportSafely('pdf')),
             openNativeShare: options.openNativeShare || (() => {
@@ -537,7 +569,7 @@
             });
             observer.observe(doc.documentElement, {
                 attributes: true,
-                attributeFilter: ['class', 'hidden', 'style', 'data-state'],
+                attributeFilter: ['class', 'hidden', 'style', 'data-state', 'disabled', 'aria-disabled', 'aria-hidden', 'inert'],
                 childList: true,
                 subtree: true
             });
@@ -558,6 +590,7 @@
         // piece of ChatGPT UI we hook into disappears.
         try {
             doc.defaultView.ChatExporter = {
+                zip: () => actions.exportZip(),
                 markdown: () => actions.exportMarkdown(),
                 pdf: () => actions.exportPdf(),
                 showLauncher: () => {
