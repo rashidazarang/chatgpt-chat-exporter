@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { JSDOM } = require('jsdom');
 const engine = require('../src/extraction-engine');
+const schema = require('../docs/conversation.schema.json');
 const { readZip } = require('../test-support/read-zip');
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMwmHnmPwAFJwKVhZG1WQAAAABJRU5ErkJggg==', 'base64');
@@ -48,6 +49,8 @@ test('a text-only chat downloads one ZIP with real PDF, Markdown and matching st
     const pdf = files.get(result.filename.replace(/zip$/, 'pdf')).toString('latin1');
     assert.match(pdf, /^%PDF-[\s\S]*Start here[\s\S]*Last answer[\s\S]*%%EOF\s*$/);
     const log = JSON.parse(files.get('conversation.json'));
+    assert.deepEqual(Object.keys(log).sort(), [...schema.required].sort());
+    assert.deepEqual(Object.keys(log.messages[0]).sort(), Object.keys(schema.$defs.message.properties).sort());
     assert.deepEqual(log.messages.map(m => m.content), ['Start here', 'Last answer']);
     assert.ok(log.messages.every(m => m.timestampIso && result.content.includes(m.content)));
     assert.equal(log.complete, true);
@@ -147,6 +150,17 @@ test('page fallback binds window timers and captures file cards and sandbox link
     assert.equal(downloads.length, 0);
 });
 
+test('the archive schema allows a page turn with no time or just a display label', async t => {
+    const html = '<div data-message-author-role="user">Question</div>' +
+        '<div data-message-author-role="assistant">Answer<time data-testid="timestamp">Yesterday</time></div>';
+    const { options } = fixture(t, [], null, html, 'https://chatgpt.com/?temporary-chat=true');
+    const { files } = await engine.exportConversationFull({ ...options, download: false });
+    const { messages } = JSON.parse(files.find(file => file.path === 'conversation.json').data);
+    assert.deepEqual(Object.keys(messages[0]).sort(), [...schema.$defs.message.required].sort());
+    assert.equal(messages[1].timestamp, 'Yesterday');
+    assert.equal(messages[1].timestampIso, '');
+});
+
 test('download buttons survive interface fallback and titled sandbox links retain their title', async t => {
     const reply = say('assistant', '<box gap={2}><button onClick={()=>download("sandbox:/mnt/data/Book.xlsx")}>Get workbook</button></box>');
     reply.metadata.model_dil_v2 = { fallbackMarkdown: 'Your workbook is ready.' };
@@ -228,14 +242,22 @@ test('file references keep download names, same-name revisions and an explicitly
     });
     const result = await engine.exportConversationFull(options);
     const zip = readZip(Buffer.from(await downloads[0].arrayBuffer()));
-    const { messages } = JSON.parse(zip.get('conversation.json'));
+    const { messages, complete, missingFiles } = JSON.parse(zip.get('conversation.json'));
     assert.equal(zip.get('files/001-art.zip').toString(), 'earlier bytes');
     assert.equal(zip.get('files/002-art.zip').toString(), 'revised bytes');
     assert.equal(zip.get('files/003-notes.md').toString(), '# Readme');
     assert.match(messages[5].content, /\[art\.zip\]\(files\/002-art\.zip\)/);
     assert.equal(messages[5].attachments[0].previousCopy, true);
+    const attachment = schema.$defs.attachment;
+    const repeated = messages[5].attachments[0];
+    assert.deepEqual(Object.keys(repeated).sort(), Object.keys(attachment.properties).sort());
+    assert.match(repeated.path, new RegExp(attachment.properties.path.pattern));
+    assert.ok(zip.has(repeated.path));
     assert.match(messages[5].content, /last copy from this chat/);
+    assert.deepEqual(Object.keys(messages[7].attachments[0]).sort(), [...attachment.required].sort());
     assert.equal(messages[7].attachments[0].path, null);
+    assert.equal(complete, false);
+    assert.deepEqual(missingFiles, result.missingFiles);
     assert.deepEqual(result.missingFiles, ['art.zip']);
     assert.doesNotMatch(result.content, /file-notes|library-shared/);
 });

@@ -38,7 +38,9 @@ jobs:
         if: matrix.node-version == '24'
         with:
           name: release-candidate
-          path: dist/
+          path: |
+            dist/chatgpt-chat-exporter-v*.zip
+            dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 14
 
