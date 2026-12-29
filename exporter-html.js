@@ -1338,11 +1338,14 @@
         }
 
         function tableCellText(cell) {
-            // Escape only the structural pipe character; doubling backslashes here
-            // garbled cells that legitimately contain them, such as paths or
-            // escape sequences (issue #25).
-            return normalizeWhitespace(getText(cell))
-                .replace(/\|/g, '\\|') || ' ';
+            // A backslash immediately before a pipe can cancel the pipe's
+            // Markdown escape. Encode just those backslashes as literal text,
+            // preserving paths and sequences such as \n elsewhere (issue #25).
+            const text = normalizeWhitespace(getText(cell));
+            return text.replace(/\\+|\|/g, (part, index) => {
+                if (part === '|') return '\\|';
+                return text[index + part.length] === '|' ? '&#92;'.repeat(part.length) : part;
+            }) || ' ';
         }
 
         function tableToMarkdown(table) {

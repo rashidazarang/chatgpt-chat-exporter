@@ -195,3 +195,11 @@ test('ZIP localizes bare generated paths outside code and keeps same-name files 
     assert.match(result.conversation.messages[3].content, /\[answer.txt\]\(files\/002-answer.txt\)/);
     assert.match(result.content, /sandbox:\/mnt\/data\/literal.txt/);
 });
+
+test('a backslash before a pipe cannot split an archived Markdown table cell', async t => {
+    const html = '<div data-message-author-role="assistant"><table><tr><th>Path</th><th>Value</th></tr>' +
+        '<tr><td>C:\\tmp\\a</td><td>first\\|second\\\\|third | last</td></tr></table></div>';
+    const { options } = fixture(t, [], null, html, 'https://chatgpt.com/?temporary-chat=true');
+    const result = await engine.exportConversationFull({ ...options, download: false });
+    assert.ok(result.content.includes('| C:\\tmp\\a | first&#92;\\|second&#92;&#92;\\|third \\| last |'));
+});
