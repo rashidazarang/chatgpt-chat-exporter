@@ -6,6 +6,7 @@ const { JSDOM } = require('jsdom');
 const engine = require('../src/extraction-engine');
 const { version } = require('../package.json');
 const root = path.resolve(__dirname, '..');
+const ids = ['chatgpt-zip', 'chatgpt-markdown', 'chatgpt-html', 'chatgpt-pdf', 'gemini-markdown'];
 
 test('diagnostics and every userscript report the package version', () => {
     assert.equal(engine.version, version);
@@ -14,7 +15,31 @@ test('diagnostics and every userscript report the package version', () => {
     }
 });
 
-for (const id of ['chatgpt-zip', 'chatgpt-markdown', 'chatgpt-html', 'chatgpt-pdf', 'gemini-markdown']) {
+test('the installer links to each exact bookmark and its sibling text file, online and offline', () => {
+    const folder = path.join(root, 'public/bookmarklets');
+    const html = fs.readFileSync(path.join(folder, 'index.html'), 'utf8');
+    for (const [url, directory] of [
+        ['https://example.org/bookmarklets?from=docs#install', 'https://example.org/bookmarklets/'],
+        ['https://example.org/bookmarklets/', 'https://example.org/bookmarklets/'],
+        ['file:///downloads/My%20release/public/bookmarklets/index.html', 'file:///downloads/My%20release/public/bookmarklets/']
+    ]) {
+        const { window } = new JSDOM(html, { url, runScripts: 'dangerously' });
+        try {
+            const rows = window.document.querySelectorAll('li');
+            assert.equal(rows.length, ids.length);
+            ids.forEach((id, i) => {
+                const [bookmark, copy] = rows[i].querySelectorAll('a');
+                assert.equal(copy.href, directory + id + '.txt');
+                const expected = fs.readFileSync(path.join(folder, id + '.txt'), 'utf8').trim();
+                assert.ok(bookmark.getAttribute('href') === expected, id + ' must match the distributed URL');
+            });
+        } finally {
+            window.close();
+        }
+    }
+});
+
+for (const id of ids) {
     test(`${id} bookmarklet executes its embedded exporter and downloads without loading code`, { timeout: 5000 }, async t => {
         const gemini = id.startsWith('gemini');
         const dom = new JSDOM(`<title>Bookmark audit</title><main>${gemini
