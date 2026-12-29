@@ -22,7 +22,13 @@ A single extraction feeds the three transcripts. ChatGPT file IDs and generated 
 
 Each generated link is checked in the message that created it. If a later message repeats the same path, lists other files but no new version, and ChatGPT returns 404, the link points to the last saved copy. The transcript labels it and its JSON attachment has `previousCopy: true`. Files with matching names from different messages are kept separately.
 
-The exporter preserves code blocks and captures supported rendered widgets when it can match them to the right message. Widget charts and controls are exported as static data. Set `debugWidgets: true` in the engine options to see counts. Embedded SVGs retain accessible text where available.
+The exporter matches a rendered widget to its stored reply by message ID. It can revisit turns as they load, capture the current settings of visible controls and save supported charts as static PNGs. It keeps accessible text when available. A signed or unreadable image may have no local copy. Check `missing-files.txt` for gaps.
+
+### Checking widgets and images
+
+Set `DEBUG_WIDGETS` to `true` in the ChatGPT console script or pass `debugWidgets: true` to `ChatExporterEngine.exportConversationFull()`. The report shows which widgets were observed and which could be saved. Choose the HTML download in the report to compare a redacted view of the page structure with the exported result. The diagnostic file stays separate from the conversation ZIP. Review it before attaching it to a bug report. Applications that suppress the dialog with `notify: false` can read `result.widgetDebug.report` and `result.widgetDebug.fixture`.
+
+For slow canvas images, set `imageRasterizationAttempts` (1–10, default 3) and `imageRasterizationRetryDelayMs` (0–2000, default 100) on the async engine call. To change the defaults when building the exporters, set `CHAT_EXPORTER_IMAGE_RASTERIZATION_ATTEMPTS` and `CHAT_EXPORTER_IMAGE_RASTERIZATION_RETRY_DELAY_MS` before running `npm run build`. Retries stop when the page changes the source or blocks access to the pixels.
 
 To adjust the download limits with the engine loaded, use the async API. For example, this allows up to 150 MiB per file and 300 MiB total. Larger archives require more browser memory.
 

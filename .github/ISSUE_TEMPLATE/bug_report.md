@@ -22,7 +22,7 @@ A clear and concise description of what you expected to happen.
 
 **Exporter context**
 - Exporter version:
-- Provider and format (ChatGPT/Gemini, Markdown/HTML/PDF):
+- Provider and format (ChatGPT/Gemini, ZIP/Markdown/HTML/PDF):
 - Installation (userscript manager, console, bookmarklet):
 - Conversation type (stored, temporary, shared, project):
 - Approximate message count; images or Deep Research involved:
@@ -30,6 +30,8 @@ A clear and concise description of what you expected to happen.
 
 **Safe reproduction**
 Prefer synthetic example messages. Redact titles and URLs from selector-doctor output. Never include cookies, tokens, signed download links, or private conversation captures. See SECURITY.md for private vulnerability reporting.
+
+For widget problems, use the [diagnostic guide](https://github.com/rashidazarang/chatgpt-chat-exporter/blob/master/docs/EXPORTER_GUIDE.md#checking-widgets-and-images). Only share the redacted HTML fixture after reviewing its contents. Keep the conversation ZIP private.
 
 **Desktop (please complete the following information):**
  - OS: [e.g. iOS]

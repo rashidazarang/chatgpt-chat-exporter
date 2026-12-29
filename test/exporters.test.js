@@ -3753,3 +3753,86 @@ test('full extraction without a scrollable container matches single-pass output'
 
     assert.deepEqual(full.messages.map(m => m.content), single.messages.map(m => m.content));
 });
+
+function mountedReply(t, markup, caption = 'Stored caption') {
+    const dom = payloadDom();
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const reply = document.querySelector('[data-message-author-role="assistant"]');
+    reply.dataset.messageId = 'd2';
+    reply.innerHTML = markup;
+    dom.window.fetch = chatGptBackendStub({ payload: dilPayload(caption) }).fetch;
+    return { document, scroll: false, awaitStreaming: false, download: false, notify: false };
+}
+
+test('stored replies retain mounted images and ignore controls, icons and unrelated turns', async t => {
+    const options = mountedReply(t, '<div role="presentation"><button aria-label="Preview image">' +
+        '<img src="https://example.org/art.png" alt="Sleeve"></button></div>' +
+        '<img src="https://example.org/art.png" alt="Thumbnail"><button><img src="/menu.png"></button>' +
+        '<div data-message-id="other"><img src="/unrelated.png"></div><img hidden src="/hidden.png">' +
+        '<img src="/icon" height="16" width="16">');
+    const result = await engine.extractConversationFull(options);
+    assert.equal(result.source, 'payload');
+    assert.equal(result.messages[1].content, 'Stored caption\n\n![Sleeve](https://example.org/art.png)');
+    assert.equal(result.imageReport.observed, 1);
+    assert.equal(result.imageReport.sourceLinks, 1);
+});
+
+test('a visible card can be the entire reply when the stored text is empty', async t => {
+    const options = mountedReply(t, '<div data-d-component="card"><strong>Traffic forecast</strong></div>', '');
+    const unit = options.document.querySelector('[data-message-id="d2"]');
+    unit.removeAttribute('data-message-id');
+    unit.setAttribute('data-chatgpt-search-message-ids', 'd2 d2 media-record');
+    const result = await engine.extractConversationFull(options);
+    assert.equal(result.source, 'payload');
+    assert.match(result.messages[1].content, /Traffic forecast/);
+    assert.equal(result.expectedMessages, 2);
+    assert.equal(result.complete, true);
+});
+
+test('late image sources on a stored reply survive remounting and reach the ZIP', async t => {
+    const options = mountedReply(t, '<img alt="Late">');
+    options.document.defaultView.setTimeout(() => {
+        options.document.querySelector('img').outerHTML = '<img alt="Late" src="data:image/png;base64,iVBORw0KGgo=">';
+    }, 10);
+    const result = await engine.exportConversationFull({ ...options, format: 'zip', scrollDelay: 40 });
+    assert.match(result.content, /images\/image-001.png/);
+    assert.equal(result.files.find(file => file.path === 'images/image-001.png').data.length, 8);
+});
+
+test('ZIP flags missing inline bytes without saving signed URLs or retrying remote downloads', async t => {
+    const options = mountedReply(t, '<img src="https://example.org/file.png?sig=private-value" alt="Map">');
+    const win = options.document.defaultView;
+    const fetch = win.fetch;
+    const urls = [];
+    win.fetch = (...args) => { urls.push(args[0]); return fetch(...args); };
+    const result = await engine.exportConversationFull({ ...options, format: 'zip' });
+    assert.equal(result.missingFiles.length, 1);
+    assert.equal(urls.some(url => String(url).includes('example.org')), false);
+    assert.match(result.content, /\[Image: Map\]/);
+    assert.doesNotMatch(result.content, /private-value/);
+    assert.equal(JSON.parse(result.files.find(item => item.path === 'conversation.json').data).complete, false);
+});
+
+test('a delayed canvas read retries within the configured limit and embeds the mounted blob', async t => {
+    const options = mountedReply(t, '<img src="blob:https://chatgpt.com/diagram" width="40" height="30" alt="Diagram">');
+    const win = options.document.defaultView;
+    const png = 'data:image/png;base64,iVBORw0KGgo=';
+    let calls = 0;
+    win.CanvasRenderingContext2D = class {};
+    Object.defineProperties(options.document.querySelector('img'), { naturalWidth: { value: 40 }, naturalHeight: { value: 30 } });
+    win.HTMLCanvasElement.prototype.getContext = () => ({ drawImage() {} });
+    win.HTMLCanvasElement.prototype.toDataURL = () => ++calls === 2 ? png : '';
+    const fetch = win.fetch;
+    win.fetch = (url, ...args) => String(url).startsWith('blob:') ? new Response(null, { status: 404 }) : fetch(url, ...args);
+    const run = imageRasterizationAttempts => engine.extractConversationFull({
+        ...options, imageRasterizationAttempts, imageRasterizationRetryDelayMs: 0
+    });
+    assert.equal((await run(1)).imageReport.unavailable, 1);
+    assert.equal(calls, 1);
+    calls = 0;
+    const result = await run(3);
+    assert.equal(calls, 2);
+    assert.equal(result.imageReport.embedded, 1);
+    assert.equal(result.messages[1].content, 'Stored caption\n\n![Diagram](' + png + ')');
+});

@@ -68,7 +68,7 @@ The archive is built in your browser using your current ChatGPT session. You can
    - **HTML (.html):** [exporter-html.js](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/exporter-html.js)
    - **PDF (print-ready HTML):** [exporter-pdf.js](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/exporter-pdf.js)
    - To omit ChatGPT's per-answer reasoning/progress blocks, change `const INCLUDE_REASONING = true` to `false` before pasting.
-   - To inspect widget counts, set `DEBUG_WIDGETS` to `true`. The widget diagnostics contain counts only.
+   - To check a widget, set `DEBUG_WIDGETS` to `true`. The report shows what was captured and offers a separate, redacted HTML file for comparing the widget structure with its exported output. Review it before sharing.
 4. The file downloads automatically, named after your conversation title
 
 With a userscript installed, you can also run `ChatExporter.zip()`. The ZIP covers the active conversation branch. It uses the stored record when available and falls back to reading the page. Keep the tab in the foreground. See the [format guide](docs/EXPORTER_GUIDE.md) for file limits and troubleshooting.
@@ -83,7 +83,7 @@ For a standalone Markdown ZIP, extract it and keep the `.md` file beside its `im
 
 ### Method 3: Bookmarklet
 
-1. Open the bookmarklet for the export you want and copy all of its text: ChatGPT → [Export all (.zip)](public/bookmarklets/chatgpt-zip.txt), [Markdown](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/public/bookmarklets/chatgpt-markdown.txt), [HTML](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/public/bookmarklets/chatgpt-html.txt) or [PDF](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/public/bookmarklets/chatgpt-pdf.txt), or Gemini → [Markdown](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/public/bookmarklets/gemini-markdown.txt).
+1. Open the bookmarklet for the export you want and copy all of its text: ChatGPT → [Export all (.zip)](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/public/bookmarklets/chatgpt-zip.txt), [Markdown](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/public/bookmarklets/chatgpt-markdown.txt), [HTML](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/public/bookmarklets/chatgpt-html.txt) or [PDF](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/public/bookmarklets/chatgpt-pdf.txt), or Gemini → [Markdown](https://github.com/rashidazarang/chatgpt-chat-exporter/raw/master/public/bookmarklets/gemini-markdown.txt).
 2. Create a bookmark (bookmark any page, then edit it), paste that text as its URL, and name it, for example, "Export chat".
 3. Open a conversation and click the bookmark.
 

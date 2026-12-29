@@ -341,14 +341,15 @@ test('an upload the page embedded is not added again from the stored record', as
     assert.equal(result.messages[0].attachments[0].name, 'upload.png');
 });
 
-test('an upload the page only linked is still embedded from the stored record', async t => {
+test('an upload is embedded from the stored record without exposing the private preview endpoint', async t => {
     const dom = page(); t.after(() => dom.window.close());
     dom.window.document.querySelector('[data-message-id="u"]').innerHTML =
         '<img src="https://chatgpt.com/backend-api/estuary/content/file-image" alt="preview">';
     dom.window.fetch = backend(withImage(), url => url.includes('/files/download/')
         ? new Response(Buffer.from('iVBORw==', 'base64'), { headers: { 'content-type': 'image/png' } }) : null);
     const result = await extract(dom, { format: 'html' });
-    assert.match(result.messages[0].content, /src="https:\/\/chatgpt.com\/backend-api\/estuary\/content\/file-image"/);
+    assert.doesNotMatch(result.messages[0].content, /backend-api|file-image/);
+    assert.equal((result.messages[0].content.match(/<img /g) || []).length, 1);
     assert.match(result.messages[0].content, /<figure class="embedded-image"><img class="exported-media" src="data:image\/png/);
 });
 
